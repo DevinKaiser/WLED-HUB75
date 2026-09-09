@@ -1,0 +1,5 @@
+{
+  "name": "matrix_weather",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}
