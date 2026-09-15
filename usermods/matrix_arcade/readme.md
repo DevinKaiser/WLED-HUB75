@@ -12,7 +12,7 @@ no mirroring or transpose. Other matrices at least 16x8 also render with clippin
 | --- | --- | --- |
 | Pac-Man | Speed, Ghosts (1-4), Spacing, Mouth opening | Reverse, Scenery / maze color |
 | Kong | Speed, Barrels (1-4), Runner position, Jump height | Face left, Scenery / girder color |
-| Mario Run | Speed, Pipe height, Pipe spacing, Jump height | Reverse, Ground / ground color |
+| Mario Run | Speed, Pipe height, Pipe spacing, Jump height, Pipe variation | Reverse, Ground / ground color |
 | Mario Bonus | Speed, Star rarity, Jump interval, Jump height | Face left, Ground / ground color |
 | Invaders | Speed, Aliens (1-4), Spacing, Laser speed | Reverse, Scenery / alien color |
 
@@ -54,4 +54,17 @@ respective classic games, with no affiliation implied. Registration follows
 
 
 Invaders on 16-row panels uses straight-flying bullets with pixel collision, brief explosions, and aliens that stay destroyed until the next wave. Eight-row panels keep the formation-only layout.
+
+
+## Canada Flag
+
+Select **Canada Flag** in Effects. **Waving** off shows a static red/white flag
+with a pixel maple leaf; turn it on for animated cloth movement and shading.
+Sliders: Wind speed (0 freezes the wave), Wave height, Wavelength (higher values
+produce more folds across the panel), and Fold shading. Reverse wind changes the
+travel direction. Colors stay red and white; WLED brightness still applies.
+Designed for 32x16 and scaled for other supported panel sizes, including 32x8.
+Save static and waving versions as separate presets if desired.
+
+Mario Run: coins disappear when Mario touches them and stay collected for the rest of that pipe's pass. Pipe variation is a new slider (0-31): 0 keeps all pipes at the Pipe height setting; larger values allow a wider range of shorter pipes. Each pipe keeps its height while scrolling. On eight-row panels variation allows one- and two-pixel pipes. New pipes bring new coins on tall panels.
 

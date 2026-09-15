@@ -63,8 +63,13 @@ columns** and is centered. Current weather shows a 7x7 icon alongside the large
 rounded temperature. Negative and three-digit readings fit; extremely long readings
 omit the degree mark. Units are selected in settings rather than appended to each number.
 
-On a 16-row panel, separate pages use **12-pixel text and native 14x14 weather
-icons**. The clock still reserves 25 columns. Weather uses 14 icon columns, one
+On a 16-row panel, standalone clocks default to a bold **32x14** face. The
+`clockFont` dropdown selects **Large 14px full width** or the previous **Classic
+12px** face. This applies to alternating clock pages only; the stacked clock stays
+eight pixels tall. Palette coloring and the blinking colon work with either font.
+
+Other separate pages use **12-pixel text and native 14x14 weather
+icons**. The classic clock reserves 25 columns; the new large clock reserves 32. Weather uses 14 icon columns, one
 blank column, and 17 temperature columns. Very long negative Fahrenheit readings
 use a narrower font so the complete number fits.
 

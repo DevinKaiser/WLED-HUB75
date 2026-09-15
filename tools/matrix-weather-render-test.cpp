@@ -159,6 +159,15 @@ int main() {
   modeWeatherClock(); preview(".pio/weather-clock-16.svg");
   fakeMillis = options.clockSeconds * 1000 + 100; receivedAt = fakeMillis;
   modeWeatherClock(); preview(".pio/weather-current-16.svg");
+  // The large standalone face fills the width and keeps one row of vertical margin.
+  fakeMillis = receivedAt = 1000; modeWeatherClock();
+  bool left=false,right=false;
+  for(int y=1;y<15;y++) { left |= segment.pixels[y][0]!=0; right |= segment.pixels[y][31]!=0; }
+  assert(left && right);
+  for(int x=0;x<32;x++) assert(!segment.pixels[0][x] && !segment.pixels[15][x]);
+  options.clockFont=0; modeWeatherClock();
+  for(int y=0;y<16;y++) assert(!segment.pixels[y][0] && !segment.pixels[y][31]);
+  options.clockFont=1;
   options.weatherLayout = 1; modeWeatherClock(); preview(".pio/weather-combined-16.svg");
   for (int height : {8, 16}) for (uint8_t layout : {0, 1, 2, 3}) for (bool fahrenheit : {false, true}) {
     segment.height = height; options.weatherLayout = layout; options.fahrenheit = fahrenheit;

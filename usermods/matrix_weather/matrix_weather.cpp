@@ -23,6 +23,7 @@ struct DisplayOptions {
   uint8_t weatherLayout = 0; // 0 alternating, 1 stacked, 2 weather only, 3 compact side by side
   bool cycleWeather = false;
   bool clockPalette = false;
+  uint8_t clockFont = 1; // 0 built-in 12px, 1 bold 14px full-width clock on 16-row panels
   uint8_t clockPaletteSpeed = 128; // 0 stationary; 1-255 progressively faster
   bool showSunrise = false, showSunset = false, forecast24h = false, forecast3d = false, forecast7d = false;
   bool iconTest = false, showDate = false, showFeelsLike = false, animateIcons = true, blinkColon = false;
@@ -134,6 +135,26 @@ void drawClock(FontManager& font, time_t time, int x, bool compact, bool mainClo
   const uint32_t color = displayColor(palette ? SEGMENT.color_from_palette(phase, false, true, 0) :
     mainClock ? SEGCOLOR(0) : options.weatherTextColor);
   if (!color) return;
+  // A custom six-column, two-pixel-stroke face fills 32x14 without scaling a tiny font.
+  // Only standalone main clocks use it; stacked/weather timestamps keep their existing fonts.
+  if (mainClock && !compact && SEG_H == 16 && y < 0 && options.clockFont == 1) {
+    static const uint8_t digits[10] = {0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
+    static const uint8_t starts[4] = {0,7,19,26};
+    const int values[4] = {hour(time)/10,hour(time)%10,minute(time)/10,minute(time)%10};
+    for (int i=0;i<4;i++) {
+      const uint8_t bits = time ? digits[values[i]] : 0x40;
+      for (int row=0;row<14;row++) for (int col=0;col<6;col++) {
+        const bool lit = ((bits&1) && row<2) || ((bits&8) && row>=12) ||
+          ((bits&64) && row>=6 && row<8) || ((bits&2) && col>=4 && row<7) ||
+          ((bits&4) && col>=4 && row>=7) || ((bits&16) && col<2 && row>=7) ||
+          ((bits&32) && col<2 && row<7);
+        if (lit) SEGMENT.setPixelColorXY(int(starts[i])+col,row+1,color);
+      }
+    }
+    if (!options.blinkColon || second(localTime)%2==0)
+      for (int row : {5,6,10,11}) for (int col : {15,16}) SEGMENT.setPixelColorXY(col,row,color);
+    return;
+  }
   if (y < 0) y = (SEG_H - font.getFontHeight()) / 2;
   const int values[4] = {hour(time) / 10, hour(time) % 10, minute(time) / 10, minute(time) % 10};
   for (int i = 0; i < 4; i++) {
@@ -544,7 +565,7 @@ public:
     config["latitude"] = latitude;
     config["longitude"] = longitude;
 #define SAVE_OPTION(field) config[#field] = options.field
-    SAVE_OPTION(enabled); SAVE_OPTION(fahrenheit); SAVE_OPTION(weatherLayout); SAVE_OPTION(cycleWeather); SAVE_OPTION(clockPalette); SAVE_OPTION(clockPaletteSpeed);
+    SAVE_OPTION(enabled); SAVE_OPTION(fahrenheit); SAVE_OPTION(weatherLayout); SAVE_OPTION(cycleWeather); SAVE_OPTION(clockPalette); SAVE_OPTION(clockPaletteSpeed); SAVE_OPTION(clockFont);
     SAVE_OPTION(pageSeconds); SAVE_OPTION(clockSeconds);
     SAVE_OPTION(showSunrise); SAVE_OPTION(showSunset);
     SAVE_OPTION(forecast24h); SAVE_OPTION(forecast3d); SAVE_OPTION(forecast7d);
@@ -576,6 +597,7 @@ public:
     // Preserve old fullSize behavior when upgrading: false meant a combined compact page.
     options.weatherLayout = constrain(config["weatherLayout"] | ((config["fullSize"] | true) ? 0 : 3), 0, 3);
     options.enabled &= numberInRange(config["latitude"], -90, 90) && numberInRange(config["longitude"], -180, 180);
+    options.clockFont = constrain(config["clockFont"] | 1, 0, 1);
     options.clockPaletteSpeed = constrain(config["clockPaletteSpeed"] | 128, 0, 255);
     options.pageSeconds = constrain(config["pageSeconds"] | 5, 2, 60);
     options.clockSeconds = constrain(config["clockSeconds"] | 8, 2, 60);
@@ -601,11 +623,13 @@ public:
     }
     latitude = newLat; longitude = newLon;
     pageEpoch = millis();
-    return config.containsKey("clockPalette") && config.containsKey("weatherTextColor") && config.containsKey("clockPaletteSpeed");
+    return config.containsKey("clockFont") && config.containsKey("clockPalette") && config.containsKey("weatherTextColor") && config.containsKey("clockPaletteSpeed");
   }
 
   // Explain units, precedence and diagnostic controls next to their settings.
   void appendConfigData() override {
+    oappend(F("dd=addDropdown('MatrixWeather','clockFont');addOption(dd,'Classic 12px',0);addOption(dd,'Large 14px full width',1);"));
+    oappend(F("addInfo('MatrixWeather:clockFont',1,'Standalone clock on 32x16 only; stacked clock stays 8px');"));
     oappend(F("dd=addDropdown('MatrixWeather','weatherLayout');addOption(dd,'Alternate clock and weather',0);addOption(dd,'Clock above weather (16 rows)',1);addOption(dd,'Weather only',2);addOption(dd,'Compact side by side',3);"));
     oappend(F("addInfo('MatrixWeather:weatherLayout',1,'Stacked needs a full 32x16 segment; 16H means only 8 effective rows');"));
     oappend(F("addInfo('MatrixWeather:cycleWeather',1,'Cycle enabled weather pages below the clock; solar page shows both times');"));

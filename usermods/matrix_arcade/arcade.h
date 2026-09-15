@@ -208,28 +208,50 @@ template<class Canvas> void marioSprite(Canvas& c, int x, int y, bool left, bool
   if (step) c.pixel(x+(left ? size-1 : 0),y+size-1,0x804020);
 }
 
-// A scrolling pipe course with automatic jumps and floating coins.
-template<class Canvas> void marioRun(Canvas& c, uint32_t now, const Controls& o) {
+// Stable per-pipe heights: variation zero preserves the fixed height; larger values
+// allow progressively shorter pipes, with density setting the maximum height.
+inline int marioPipeHeight(uint32_t pipeId, int maximum, uint8_t variation) {
+  const int spread = (variation > 31 ? 31 : variation)*(maximum-1)/31;
+  const uint32_t mixed = pipeId*1664525U+1013904223U;
+  return maximum-int((mixed^(mixed>>16))%uint32_t(spread+1));
+}
+
+// A scrolling pipe course with collectible coins. Collision history is reconstructed
+// over a bounded contact window, so skipped frames never resurrect a collected coin.
+template<class Canvas> void marioRun(Canvas& c, uint32_t now, const Controls& o, uint8_t variation = 0) {
   const uint32_t tick = now / (180-o.speed*155/255);
   const bool tall = c.height >= 16;
   const int floor = c.height-1, size = tall ? 7 : 5;
   const int gap = 18 + o.spacing*22/255;
   const int pipeX = c.width-int(tick%gap);
   const int heroX = 5;
-  const int pipeHeight = tall ? 3+o.density*3/255 : 2;
+  const int maximumHeight = tall ? 3+o.density*3/255 : 2;
   const auto px = [&](int x) { return o.reverse ? c.width-1-x : x; };
+  const auto jumpAt = [&](int pipePosition) {
+    const int distance = pipePosition-heroX;
+    if (distance <= -6 || distance >= 10) return 0;
+    const int phase = 9-distance;
+    const int peak = tall ? 4+o.detail*3/255 : 2;
+    return phase < 4 ? peak*phase/4 : phase > 12 ? peak*(16-phase)/4 : peak;
+  };
   if (o.scenery) for (int x=0; x<c.width; x++) c.pixel(x,floor,o.accent);
   int jump = 0;
-  for (int x=pipeX; x > -gap; x-=gap) {
-    const int distance = x-heroX;
-    if (distance > -6 && distance < 10) {
-      const int phase = 9-distance;
-      const int peak = tall ? 4+o.detail*3/255 : 2;
-      jump = phase < 4 ? peak*phase/4 : phase > 12 ? peak*(16-phase)/4 : peak;
-    }
+  uint32_t pipeId = tick/gap;
+  for (int x=pipeX; x > -gap; x-=gap, --pipeId) {
+    const int candidateJump = jumpAt(x);
+    if (candidateJump > jump) jump = candidateJump;
+    const int pipeHeight = marioPipeHeight(pipeId,maximumHeight,variation);
     for (int row=0; row<pipeHeight; row++) for (int col=0; col<5; col++)
       if (row==0 || (col>0 && col<4)) c.pixel(px(x+col),floor-pipeHeight+row,col==1 ? 0x80FF30 : 0x009020);
-    if (tall) for (int row=0;row<3;row++) {
+    bool collected = false;
+    // The coin's fixed two-column hitbox overlaps Mario between these pipe positions.
+    // Check all already-traversed positions, including when rendering skipped the impact.
+    for (int contact=heroX+size-3; contact>=heroX-3; --contact) {
+      if (contact < x) continue;
+      const int heroTop = floor-size-jumpAt(contact);
+      if (heroTop <= 4 && heroTop+size-1 >= 2) { collected = true; break; }
+    }
+    if (tall && !collected) for (int row=0;row<3;row++) {
       c.pixel(px(x+2),2+row,0xFFD020);
       if (tick%4<2) c.pixel(px(x+3),2+row,0xFFA000);
     }

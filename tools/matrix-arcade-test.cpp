@@ -6,6 +6,7 @@
 #include <iostream>
 #include <string>
 #include "../usermods/matrix_arcade/arcade.h"
+#include "../usermods/matrix_arcade/canada_flag.h"
 struct Canvas {
   int width = 32, height = 16;
   uint32_t pixels[16][32] = {};
@@ -20,6 +21,43 @@ uint64_t hash(const Canvas& c) {
   return value;
 }
 int main() {
+  // Mario collects a coin on contact, retains that state after passing it, and
+  // restores fresh coins for new pipes; direct time jumps behave like normal playback.
+  struct CoinCanvas {
+    int width=32,height=16, coins=0;
+    void pixel(int,int,uint32_t color) { if(color==0xFFD020) ++coins; }
+  };
+  for(bool reverse:{false,true}) {
+    MatrixArcade::Controls o{0,255,255,0,reverse,true,0}; // 40-column spacing: one coin in view.
+    CoinCanvas before,contact,after,next;
+    MatrixArcade::marioRun(before,21*180,o); // Pipe x=11: before collision.
+    MatrixArcade::marioRun(contact,23*180,o); // Pipe x=9: jumping Mario touches coin.
+    MatrixArcade::marioRun(after,30*180,o);
+    MatrixArcade::marioRun(next,61*180,o);
+    assert(before.coins==3 && contact.coins==0 && after.coins==0 && next.coins==3);
+  }
+  for(int maximum:{2,3,6}) {
+    bool varied=false;
+    for(uint32_t id=0;id<100;id++) {
+      assert(MatrixArcade::marioPipeHeight(id,maximum,0)==maximum);
+      const int height=MatrixArcade::marioPipeHeight(id,maximum,31);
+      assert(height>=1 && height<=maximum); varied |= height!=maximum;
+    }
+    assert(varied);
+  }
+  // Static flag is time-independent, with solid red side bands and a white canton.
+  Canvas flagA,flagB;
+  MatrixArcade::Controls flagControls{128,255,64,128,false,false,0};
+  MatrixArcade::canadaFlag(flagA,0,flagControls);
+  MatrixArcade::canadaFlag(flagB,5000,flagControls);
+  assert(hash(flagA)==hash(flagB));
+  for(int y=0;y<16;y++) for(int x=0;x<8;x++) {
+    assert(flagA.pixels[y][x]==0xFF0000 && flagA.pixels[y][31-x]==0xFF0000);
+  }
+  assert(flagA.pixels[0][8]==0xFFFFFF && flagA.pixels[0][15]==0xFF0000);
+  flagControls.scenery=true;
+  Canvas waving; MatrixArcade::canadaFlag(waving,700,flagControls);
+  assert(hash(waving)!=hash(flagA));
   // Pellet writes must stop at Pac-Man's mouth in both chase phases/directions.
   struct PelletCanvas {
     int width=32,height=16;
@@ -80,7 +118,7 @@ int main() {
   bool moved=false;
   for(int y=0;y<4;y++) for(int x=0;x<9;x++) moved |= kongA.pixels[y][x]!=kongB.pixels[y][x];
   assert(moved);
-  for (int width:{16,32}) for (int height:{8,16}) for (int scene:{0,1,2,3,4}) for (uint8_t control:{0,128,255}) {
+  for (int width:{16,32}) for (int height:{8,16}) for (int scene:{0,1,2,3,4,5}) for (uint8_t control:{0,128,255}) {
     MatrixArcade::InvadersState state{};
     uint64_t first=0; bool changed=false;
     MatrixArcade::Controls o{control,control,control,control,false,true,0x2030A0};
@@ -91,11 +129,12 @@ int main() {
       if (scene==2) MatrixArcade::invaders(c,t,o,state);
       if (scene==3) MatrixArcade::marioRun(c,t,o);
       if (scene==4) MatrixArcade::marioBonus(c,t,o);
+      if (scene==5) MatrixArcade::canadaFlag(c,t,o);
       if (!t) first=hash(c); else changed |= hash(c)!=first;
     }
-    assert(changed);
+    assert(changed || (scene==5 && control==0));
   }
-  for (int scene=0;scene<5;scene++) {
+  for (int scene=0;scene<6;scene++) {
     MatrixArcade::InvadersState state{};
     Canvas c; MatrixArcade::Controls o{128,100,64,128,false,true,scene==2?0x40FF30U:0x3030A0U};
     if(scene==0) MatrixArcade::pacman(c,2700,o);
@@ -103,12 +142,14 @@ int main() {
     if(scene==2) MatrixArcade::invaders(c,2900,o,state);
     if(scene==3) MatrixArcade::marioRun(c,1000,o);
     if(scene==4) MatrixArcade::marioBonus(c,800,o);
+    if(scene==5) { o.scenery=false; MatrixArcade::canadaFlag(c,0,o); }
     std::ofstream f(".pio/arcade-"+std::to_string(scene)+".ppm"); f<<"P3\n32 16\n255\n";
     for(auto& row:c.pixels) for(auto p:row) f<<(p>>16&255)<<' '<<(p>>8&255)<<' '<<(p&255)<<'\n';
   }
   std::cout<<"Arcade scenes animate at both heights and all control extremes.\n";
 }
 // AI: end
+
 
 
 
