@@ -3,6 +3,7 @@
 
 #if defined(ARDUINO_ARCH_ESP32) && !defined(WLED_DISABLE_2D)
 #include "weather_data.h"
+#include "weather_icons.h"
 #include <HTTPClient.h>
 #include <freertos/queue.h>
 
@@ -15,14 +16,20 @@ constexpr uint32_t RETRY_INTERVAL = 60UL * 1000;
 constexpr uint32_t STALE_INTERVAL = 60UL * 60 * 1000;
 constexpr size_t BODY_LIMIT = 8192;
 constexpr uint8_t ICON_COUNT = 14;
+static_assert(sizeof(MatrixWeather::LARGE_ICONS) / sizeof(MatrixWeather::LARGE_ICONS[0]) == ICON_COUNT, "Weather icon sets must match");
 struct WeatherRequest { float latitude, longitude; uint32_t generation; };
 struct DisplayOptions {
-  bool enabled = false, fahrenheit = false, fullSize = true;
+  bool enabled = false, fahrenheit = false;
+  uint8_t weatherLayout = 0; // 0 alternating, 1 stacked, 2 weather only, 3 compact side by side
+  bool cycleWeather = false;
+  bool clockPalette = false;
+  uint8_t clockPaletteSpeed = 128; // 0 stationary; 1-255 progressively faster
   bool showSunrise = false, showSunset = false, forecast24h = false, forecast3d = false, forecast7d = false;
   bool iconTest = false, showDate = false, showFeelsLike = false, animateIcons = true, blinkColon = false;
   bool temperatureScale = false;
   uint8_t pageSeconds = 5, clockSeconds = 8, nightStart = 22, nightEnd = 7, nightBrightness = 100;
   float scaleColdC = 0, scaleMildC = 20, scaleHotC = 35;
+  uint32_t weatherTextColor = 0xFFFFFF;
   uint32_t temperatureColor = 0xFFFFFF, coldColor = 0x0080FF, mildColor = 0x00FF80, hotColor = 0xFF3000;
 } options;
 QueueHandle_t requests = nullptr, results = nullptr;
@@ -104,35 +111,41 @@ int textWidth(FontManager& font, const char* text) {
   for (size_t i = 0; i < 48 && text[i]; i++) width += font.getGlyphWidth(text[i]) + font.getFontSpacing();
   return max(0, width);
 }
-void drawText(FontManager& font, const char* text, int x, uint32_t color) {
+void drawText(FontManager& font, const char* text, int x, uint32_t color, int y = -1) {
   color = displayColor(color);
   if (!color) return; // FontManager treats col2=0 as a palette request, not solid black.
-  const int y = (8 - font.getFontHeight()) / 2;
+  if (y < 0) y = (SEG_H - font.getFontHeight()) / 2;
   for (size_t i = 0; i < 48 && text[i]; i++) {
     font.drawCharacter(text[i], x, y, color, color, 0);
     x += font.getGlyphWidth(text[i]) + font.getFontSpacing();
   }
 }
-void centerText(FontManager& font, const char* text, uint32_t color) {
-  drawText(font, text, (32 - textWidth(font, text)) / 2, color);
+void centerText(FontManager& font, const char* text, uint32_t color, int y = -1) {
+  drawText(font, text, (32 - textWidth(font, text)) / 2, color, y);
 }
 
 // Use fixed digit slots and a single-column colon: 25 columns large, 17 compact.
-void drawClock(FontManager& font, time_t time, int x, bool compact, bool blink = false) {
+void drawClock(FontManager& font, time_t time, int x, bool compact, bool mainClock = false, int y = -1) {
   const int digitWidth = compact ? 3 : 5;
   const int stride = digitWidth + 1;
-  const uint32_t color = displayColor(SEGCOLOR(0));
+  const bool palette = mainClock && options.clockPalette;
+  // Sample once per frame so every digit and the colon cycle through the palette together.
+  const uint8_t phase = options.clockPaletteSpeed ? millis() / (256 - options.clockPaletteSpeed) : 0;
+  const uint32_t color = displayColor(palette ? SEGMENT.color_from_palette(phase, false, true, 0) :
+    mainClock ? SEGCOLOR(0) : options.weatherTextColor);
   if (!color) return;
+  if (y < 0) y = (SEG_H - font.getFontHeight()) / 2;
   const int values[4] = {hour(time) / 10, hour(time) % 10, minute(time) / 10, minute(time) % 10};
   for (int i = 0; i < 4; i++) {
     const char ch = time ? '0' + values[i] : '-';
     const int pos = x + i * stride + (i >= 2 ? 2 : 0);
-    font.drawCharacter(ch, pos + (digitWidth - font.getGlyphWidth(ch)) / 2, compact ? 1 : 0, color, color, 0);
+    font.drawCharacter(ch, pos + (digitWidth - font.getGlyphWidth(ch)) / 2, y, color, color, 0);
   }
-  if (!blink || !options.blinkColon || second(localTime) % 2 == 0) {
-    SEGMENT.setPixelColorXY(x + 2 * stride, 2, color);
-    SEGMENT.setPixelColorXY(x + 2 * stride, compact ? 4 : 5, color);
+  if (!mainClock || !options.blinkColon || second(localTime) % 2 == 0) {
+    SEGMENT.setPixelColorXY(x + 2 * stride, y + (compact ? 1 : font.getFontHeight() / 3), color);
+    SEGMENT.setPixelColorXY(x + 2 * stride, y + (compact ? 3 : 2 * font.getFontHeight() / 3), color);
   }
+
 }
 
 // Group WMO conditions without indexing the bitmap table from untrusted values.
@@ -150,8 +163,9 @@ uint8_t conditionIcon(uint8_t code, bool daylight) {
 }
 
 // Original 7x7 art: clear day/night, partly cloudy day/night, cloud, fog, drizzle,
-// rain, freezing rain, snow, thunder, hail, sunrise and sunset. All animation stays in its tile.
-void drawIcon(uint8_t icon, int x) {
+// rain, freezing rain, snow, thunder, hail, sunrise and sunset. Tall pages use the native
+// 14x14 set in weather_icons.h; animation stays within the selected tile size.
+void drawIcon(uint8_t icon, int x, int yOffset = -1, bool large = false) {
   static const uint8_t icons[ICON_COUNT][7] PROGMEM = {
     {0x08,0x2A,0x1C,0x7F,0x1C,0x2A,0x08}, {0x1C,0x30,0x60,0x60,0x60,0x32,0x1C},
     {0x20,0x74,0x28,0x1C,0x3E,0x7F,0x3E}, {0x30,0x60,0x40,0x1C,0x3E,0x7F,0x3E},
@@ -166,19 +180,22 @@ void drawIcon(uint8_t icon, int x) {
     0x0080FF,0x80B0FF,0x80C0FF,0xFFAA00,0xC080FF,0xFF8800,0xFF4400
   };
   if (icon >= ICON_COUNT) return;
+  const int size = large ? 14 : 7;
+  if (yOffset < 0) yOffset = (SEG_H - size) / 2;
   uint32_t color = pgm_read_dword(&colors[icon]);
   const bool phase = options.animateIcons && (millis() / 500) % 2;
   if (phase && (icon == 0 || icon == 10)) color = color_fade(color, 150);
   color = displayColor(color);
-  for (int y = 0; y < 7; y++) {
-    uint8_t row = pgm_read_byte(&icons[icon][y]);
-    if (phase && y >= 5 && (icon == 6 || icon == 7 || icon == 8 || icon == 11)) row = (row >> 1) | ((row & 1) << 6);
-    for (int col = 0; col < 7; col++) if (row & (0x40 >> col)) SEGMENT.setPixelColorXY(x + col, y, color);
+  for (int y = 0; y < size; y++) {
+    uint16_t row = large ? pgm_read_word(&MatrixWeather::LARGE_ICONS[icon][y]) : pgm_read_byte(&icons[icon][y]);
+    if (phase && y >= (large ? 9 : 5) && (icon == 6 || icon == 7 || icon == 8 || icon == 11)) row = (row >> 1) | ((row & 1) << (size - 1));
+    for (int col = 0; col < size; col++) if (row & (1U << (size - 1 - col))) SEGMENT.setPixelColorXY(x + col, yOffset + y, color);
   }
 }
 
 // Fit signed readings in the available tile; omit the degree mark only for extreme values.
-void drawTemperature(FontManager& font, float celsius, int x, int available) {
+void drawTemperature(FontManager& font, float celsius, int x, int available, int y = -1) {
+  if (y < 0) y = (SEG_H - font.getFontHeight()) / 2;
   const int value = lroundf(options.fahrenheit ? celsius * 1.8f + 32 : celsius);
   char text[8];
   snprintf(text, sizeof(text), "%d", value);
@@ -188,20 +205,20 @@ void drawTemperature(FontManager& font, float celsius, int x, int available) {
   if (width > available) {
     // Compact negative three-digit temperatures need a narrow minus to stay out of the clock.
     if (text[0] == '-' && textWidth(font, text + 1) + 3 <= available) {
-      SEGMENT.setPixelColorXY(x, 3, displayColor(color));
-      SEGMENT.setPixelColorXY(x + 1, 3, displayColor(color));
-      drawText(font, text + 1, x + 3, color);
-    } else drawText(font, "--", x, color);
+      SEGMENT.setPixelColorXY(x, y + font.getFontHeight() / 2, displayColor(color));
+      SEGMENT.setPixelColorXY(x + 1, y + font.getFontHeight() / 2, displayColor(color));
+      drawText(font, text + 1, x + 3, color, y);
+    } else drawText(font, "--", x, color, y);
     return;
   }
   x += (available - width - (degree ? 3 : 0)) / 2;
-  drawText(font, text, x, color);
+  drawText(font, text, x, color, y);
   if (degree) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++)
-    SEGMENT.setPixelColorXY(x + width + 1 + dx, dy, displayColor(color));
+    SEGMENT.setPixelColorXY(x + width + 1 + dx, y + dy, displayColor(color));
 }
 
 enum class PageKind : uint8_t { Clock, Current, Sunrise, Sunset, Date, FeelsLabel, Feels,
-  HoursLabel, HoursGraph, HourLabel, HourValue, DayLabel, DayLow, DayHigh };
+  HoursLabel, HoursGraph, HourLabel, HourValue, DayLabel, DayLow, DayHigh, Solar };
 struct Page { PageKind kind; uint8_t index; };
 
 // Each forecast group gets a clock page, keeping time visible throughout long forecast rotations.
@@ -209,18 +226,28 @@ Page currentPage(uint32_t& age) {
   Page pages[64];
   uint8_t count = 0;
   const auto add = [&](PageKind kind, uint8_t index = 0) { if (count < 64) pages[count++] = {kind, index}; };
-  add(PageKind::Clock); add(PageKind::Current);
+  const bool stacked = options.weatherLayout == 1;
+  const auto addClock = [&]() {
+    if (!stacked && options.weatherLayout != 2) add(options.weatherLayout == 3 ? PageKind::Current : PageKind::Clock);
+  };
+  addClock();
+  if (options.weatherLayout != 3) add(PageKind::Current);
+  if (stacked && !options.cycleWeather) { age = 0; return pages[0]; }
   if (options.showDate) add(PageKind::Date);
   if (options.showFeelsLike) { add(PageKind::FeelsLabel); add(PageKind::Feels); }
-  if (options.showSunrise) add(PageKind::Sunrise);
-  if (options.showSunset) add(PageKind::Sunset);
+  if (stacked) {
+    if (options.showSunrise || options.showSunset) add(PageKind::Solar);
+  } else {
+    if (options.showSunrise) add(PageKind::Sunrise);
+    if (options.showSunset) add(PageKind::Sunset);
+  }
   if (options.forecast24h) {
     add(PageKind::HoursLabel); add(PageKind::HoursGraph);
-    for (uint8_t i = 5; i < HOURS; i += 6) { add(PageKind::Clock); add(PageKind::HourLabel, i); add(PageKind::HourValue, i); }
+    for (uint8_t i = 5; i < HOURS; i += 6) { addClock(); add(PageKind::HourLabel, i); add(PageKind::HourValue, i); }
   }
   const uint8_t days = options.forecast7d ? DAYS : options.forecast3d ? 3 : 0;
   for (uint8_t i = 0; i < days; i++) {
-    add(PageKind::Clock); add(PageKind::DayLabel, i); add(PageKind::DayLow, i); add(PageKind::DayHigh, i);
+    addClock(); add(PageKind::DayLabel, i); add(PageKind::DayLow, i); add(PageKind::DayHigh, i);
   }
   uint32_t duration = 0;
   for (uint8_t i = 0; i < count; i++) duration += (pages[i].kind == PageKind::Clock ? options.clockSeconds : options.pageSeconds) * 1000UL;
@@ -245,36 +272,141 @@ const DayForecast* todayForecast() {
 }
 
 // A full-width hourly trend: 24 columns, first hour left, last hour right; relative vertical scale.
-void drawHourlyGraph() {
+void drawHourlyGraph(int yOffset = 0, int height = SEG_H) {
   float low = 100, high = -100;
   for (const auto& slot : weather.hourly) if (slot.valid) { low = min(low, slot.temperature); high = max(high, slot.temperature); }
   if (low > high) return;
   for (uint8_t i = 0; i < HOURS; i++) {
     const auto& slot = weather.hourly[i];
     if (!slot.valid) continue;
-    const int y = high > low ? 6 - lroundf((slot.temperature - low) * 6 / (high - low)) : 3;
-    SEGMENT.setPixelColorXY(4 + i, y, displayColor(temperatureColor(slot.temperature)));
-    if (i % 6 == 0) SEGMENT.setPixelColorXY(4 + i, 7, displayColor(0x404040));
+    const int plotHeight = height - 2;
+    const int y = high > low ? plotHeight - lroundf((slot.temperature - low) * plotHeight / (high - low)) : plotHeight / 2;
+    SEGMENT.setPixelColorXY(4 + i, yOffset + y, displayColor(temperatureColor(slot.temperature)));
+    if (i % 6 == 0) SEGMENT.setPixelColorXY(4 + i, yOffset + height - 1, displayColor(0x404040));
+  }
+}
+
+// Two short solar rows fit both event times below the clock. Original 3x3 digits
+// trade height for detail; orange up/down arrows identify rise and set respectively.
+void drawSolarTime(time_t event, int y, bool rise) {
+  static const uint8_t digits[10][3] PROGMEM = {
+    {7,5,7},{2,2,2},{6,2,3},{7,3,7},{5,7,1},
+    {3,2,6},{4,7,7},{7,1,1},{7,7,7},{7,7,1}
+  };
+  const uint32_t color = displayColor(rise ? 0xFFAA00 : 0xFF4400);
+  for (int row = 0; row < 3; row++) {
+    SEGMENT.setPixelColorXY(5, y + row, color);
+    if (row == 1) {
+      SEGMENT.setPixelColorXY(4, y + row, color);
+      SEGMENT.setPixelColorXY(6, y + row, color);
+    }
+    if (row == (rise ? 2 : 0)) {
+      SEGMENT.setPixelColorXY(3, y + row, color);
+      SEGMENT.setPixelColorXY(7, y + row, color);
+    }
+  }
+  const uint32_t textColor = displayColor(options.weatherTextColor);
+  const int values[] = {hour(event)/10, hour(event)%10, minute(event)/10, minute(event)%10};
+  for (int i = 0; i < 4; i++) for (int row = 0; row < 3; row++) {
+    const uint8_t bits = event ? pgm_read_byte(&digits[values[i]][row]) : row == 1 ? 7 : 0;
+    for (int x = 0; x < 3; x++) if (bits & (4 >> x))
+      SEGMENT.setPixelColorXY(10 + i*4 + (i >= 2 ? 2 : 0) + x, y + row, textColor);
+  }
+  SEGMENT.setPixelColorXY(18, y + 1, textColor);
+}
+
+// All lower-band pages explicitly use y=8, leaving the full-width clock untouched.
+void drawLowerWeather(FontManager& font, const Page& page, time_t clockTime) {
+  char text[16];
+  const uint32_t color = options.weatherTextColor;
+  if (page.kind == PageKind::Date) {
+    if (clockTime) snprintf(text, sizeof(text), "%02u/%02u", unsigned(month(localTime)), unsigned(day(localTime)));
+    else snprintf(text, sizeof(text), "--/--");
+    centerText(font, text, color, 8); return;
+  }
+  if (!weather.valid || millis() - receivedAt >= STALE_INTERVAL) { centerText(font, "--", 0x804000, 8); return; }
+  const auto& hourly = weather.hourly[page.index];
+  const auto& daily = weather.daily[page.index < DAYS ? page.index : 0];
+  switch (page.kind) {
+    case PageKind::Current:
+      drawIcon(conditionIcon(weather.code, weather.daylight), 0, 8);
+      drawTemperature(font, weather.temperature, 8, 24, 8); break;
+    case PageKind::Solar: {
+      const auto* today = todayForecast();
+      drawSolarTime(today ? today->rise : 0, 8, true);
+      drawSolarTime(today ? today->set : 0, 12, false); break;
+    }
+    case PageKind::FeelsLabel: centerText(font, "FEELS", color, 8); break;
+    case PageKind::Feels:
+      if (weather.feelsValid) drawTemperature(font, weather.feelsLike, 0, 32, 8);
+      else centerText(font, "--", 0x804000, 8);
+      break;
+    case PageKind::HoursLabel: centerText(font, "24H", color, 8); break;
+    case PageKind::HoursGraph: {
+      bool any = false;
+      for (const auto& slot : weather.hourly) any |= slot.valid;
+      if (any) drawHourlyGraph(8, 8); else centerText(font, "--", 0x804000, 8);
+      break;
+    }
+    case PageKind::HourLabel:
+      drawText(font, "F", 0, color, 8);
+      drawClock(font, hourly.valid ? hourly.time : 0, 7, false, false, 8); break;
+    case PageKind::HourValue:
+      if (hourly.valid) {
+        drawIcon(conditionIcon(hourly.code, hourly.daylight), 0, 8);
+        drawTemperature(font, hourly.temperature, 8, 24, 8);
+      } else centerText(font, "--", 0x804000, 8);
+      break;
+    case PageKind::DayLabel: {
+      static const char weekdays[][4] PROGMEM = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
+      if (daily.time) {
+        memcpy_P(text, weekdays[weekday(daily.time)-1], 4);
+        drawText(font, text, 11, color, 8);
+        if (daily.valid) drawIcon(conditionIcon(daily.code, true), 0, 8);
+      } else centerText(font, "--", 0x804000, 8);
+      break;
+    }
+    case PageKind::DayLow:
+    case PageKind::DayHigh:
+      drawText(font, page.kind == PageKind::DayLow ? "L" : "H", 0, color, 8);
+      if (daily.valid) drawTemperature(font, page.kind == PageKind::DayLow ? daily.low : daily.high, 6, 26, 8);
+      else drawText(font, "--", 12, 0x804000, 8);
+      break;
+    default: break;
   }
 }
 
 // Clock/weather page renderer: one cached font, no per-frame network calls or dynamic strings.
 void modeWeatherClock() {
   SEGMENT.fill(BLACK);
-  if (!options.enabled || !strip.isMatrix || !SEGMENT.is2D() || SEG_W != 32 || SEG_H != 8) return;
+  if (!options.enabled || !strip.isMatrix || !SEGMENT.is2D() || SEG_W != 32 || (SEG_H != 8 && SEG_H != 16)) return;
   uint32_t age;
   const Page page = currentPage(age);
-  const bool compact = !options.fullSize && !options.iconTest && (page.kind == PageKind::Clock || page.kind == PageKind::Current);
+  const bool tall = SEG_H == 16;
+  const bool combined = options.weatherLayout == 1 && !options.iconTest;
+  const bool compact = options.weatherLayout == 3 && !options.iconTest && page.kind == PageKind::Current;
+  // Choose once before loading the font, avoiding repeated cache changes for long readings.
+  uint8_t fontNumber = compact ? 0 : tall && !combined ? 4 : 2;
+  if (tall && !combined && !options.iconTest && (page.kind == PageKind::Current || page.kind == PageKind::HourValue)) {
+    const float value = page.kind == PageKind::Current ? weather.temperature : weather.hourly[page.index].temperature;
+    if (lroundf(options.fahrenheit ? value * 1.8f + 32 : value) <= -100) fontNumber = 1;
+  }
   FontManager font(&SEGMENT);
-  if (!font.loadFont(compact ? 0 : 2, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-:%/", false)) return;
+  if (!font.loadFont(fontNumber, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-:%/", false)) return;
   const time_t clockTime = year(localTime) >= 2020 ? localTime : 0;
-  const uint32_t labelColor = SEGCOLOR(0);
+  const uint32_t labelColor = options.weatherTextColor;
   char text[32];
   if (options.iconTest) {
     const uint8_t icon = ((millis() - pageEpoch) / (options.pageSeconds * 1000UL)) % ICON_COUNT;
-    drawIcon(icon, 0);
+    drawIcon(icon, 0, -1, tall);
     snprintf(text, sizeof(text), "I%02u", unsigned(icon + 1));
-    drawText(font, text, 12, 0xFFFFFF);
+    drawText(font, text, tall ? 16 : 12, 0xFFFFFF);
+    return;
+  }
+  if (combined) {
+    if (!tall) { centerText(font, "16H", 0xFF8000); return; }
+    drawClock(font, clockTime, 3, false, true, 0);
+    drawLowerWeather(font, page, clockTime);
     return;
   }
   if (compact) drawClock(font, clockTime, 0, true, true);
@@ -290,7 +422,7 @@ void modeWeatherClock() {
     return;
   }
   if (compact) {
-    if (page.kind == PageKind::Clock) drawIcon(conditionIcon(weather.code, weather.daylight), 21);
+    if (((millis() - pageEpoch) / (options.pageSeconds * 1000UL)) % 2 == 0) drawIcon(conditionIcon(weather.code, weather.daylight), 21);
     else drawTemperature(font, weather.temperature, 18, 14);
     return;
   }
@@ -298,8 +430,8 @@ void modeWeatherClock() {
   const DayForecast& dayForecast = weather.daily[page.index < DAYS ? page.index : 0];
   switch (page.kind) {
     case PageKind::Current:
-      drawIcon(conditionIcon(weather.code, weather.daylight), 0);
-      drawTemperature(font, weather.temperature, 8, 24); break;
+      drawIcon(conditionIcon(weather.code, weather.daylight), 0, -1, tall);
+      drawTemperature(font, weather.temperature, tall ? 15 : 8, tall ? 17 : 24); break;
     case PageKind::Sunrise:
     case PageKind::Sunset: {
       const auto* today = todayForecast();
@@ -307,10 +439,11 @@ void modeWeatherClock() {
       // Five-column up/down arrow beside a 25-column clock fits exactly across the panel.
       const bool rise = page.kind == PageKind::Sunrise;
       const uint32_t color = displayColor(rise ? 0xFFAA00 : 0xFF4400);
-      for (int y = 1; y <= 5; y++) SEGMENT.setPixelColorXY(2, y, color);
+      const int arrowY = (SEG_H - 7) / 2;
+      for (int y = 1; y <= 5; y++) SEGMENT.setPixelColorXY(2, arrowY + y, color);
       for (int i = 0; i <= 2; i++) {
-        SEGMENT.setPixelColorXY(2-i, rise ? 1+i : 5-i, color);
-        SEGMENT.setPixelColorXY(2+i, rise ? 1+i : 5-i, color);
+        SEGMENT.setPixelColorXY(2-i, arrowY + (rise ? 1+i : 5-i), color);
+        SEGMENT.setPixelColorXY(2+i, arrowY + (rise ? 1+i : 5-i), color);
       }
       drawClock(font, event ? event : 0, 7, false); break;
     }
@@ -331,8 +464,8 @@ void modeWeatherClock() {
       drawClock(font, hourForecast.valid ? hourForecast.time : 0, 7, false); break;
     case PageKind::HourValue:
       if (hourForecast.valid) {
-        drawIcon(conditionIcon(hourForecast.code, hourForecast.daylight), 0);
-        drawTemperature(font, hourForecast.temperature, 8, 24);
+        drawIcon(conditionIcon(hourForecast.code, hourForecast.daylight), 0, -1, tall);
+        drawTemperature(font, hourForecast.temperature, tall ? 15 : 8, tall ? 17 : 24);
       } else centerText(font, "--", 0x804000);
       break;
     case PageKind::DayLabel: {
@@ -340,8 +473,8 @@ void modeWeatherClock() {
       if (dayForecast.time) {
         const uint8_t dayIndex = weekday(dayForecast.time) - 1;
         memcpy_P(text, weekdays[dayIndex], 4);
-        drawText(font, text, 11, labelColor);
-        if (dayForecast.valid) drawIcon(conditionIcon(dayForecast.code, true), 0);
+        drawText(font, text, tall ? 15 : 11, labelColor);
+        if (dayForecast.valid) drawIcon(conditionIcon(dayForecast.code, true), 0, -1, tall);
       } else centerText(font, "--", 0x804000);
       break;
     }
@@ -354,7 +487,7 @@ void modeWeatherClock() {
     default: break;
   }
 }
-const char EFFECT_NAME[] PROGMEM = "Weather Clock@;Clock;;2";
+const char EFFECT_NAME[] PROGMEM = "Weather Clock@;Clock;!;2";
 } // namespace
 
 class MatrixWeatherUsermod : public Usermod {
@@ -411,7 +544,7 @@ public:
     config["latitude"] = latitude;
     config["longitude"] = longitude;
 #define SAVE_OPTION(field) config[#field] = options.field
-    SAVE_OPTION(enabled); SAVE_OPTION(fahrenheit); SAVE_OPTION(fullSize);
+    SAVE_OPTION(enabled); SAVE_OPTION(fahrenheit); SAVE_OPTION(weatherLayout); SAVE_OPTION(cycleWeather); SAVE_OPTION(clockPalette); SAVE_OPTION(clockPaletteSpeed);
     SAVE_OPTION(pageSeconds); SAVE_OPTION(clockSeconds);
     SAVE_OPTION(showSunrise); SAVE_OPTION(showSunset);
     SAVE_OPTION(forecast24h); SAVE_OPTION(forecast3d); SAVE_OPTION(forecast7d);
@@ -420,6 +553,7 @@ public:
     SAVE_OPTION(nightStart); SAVE_OPTION(nightEnd); SAVE_OPTION(nightBrightness);
     SAVE_OPTION(temperatureScale); SAVE_OPTION(scaleColdC); SAVE_OPTION(scaleMildC); SAVE_OPTION(scaleHotC);
 #undef SAVE_OPTION
+    saveColor(config, "weatherTextColor", options.weatherTextColor);
     saveColor(config, "temperatureColor", options.temperatureColor);
     saveColor(config, "coldColor", options.coldColor);
     saveColor(config, "mildColor", options.mildColor);
@@ -435,11 +569,14 @@ public:
     const bool oldEnabled = options.enabled;
     DisplayOptions defaults;
 #define READ_BOOL(field) options.field = config[#field] | defaults.field
-    READ_BOOL(enabled); READ_BOOL(fahrenheit); READ_BOOL(fullSize);
+    READ_BOOL(enabled); READ_BOOL(fahrenheit); READ_BOOL(cycleWeather); READ_BOOL(clockPalette);
     READ_BOOL(showSunrise); READ_BOOL(showSunset); READ_BOOL(forecast24h); READ_BOOL(forecast3d); READ_BOOL(forecast7d);
     READ_BOOL(iconTest); READ_BOOL(showDate); READ_BOOL(showFeelsLike); READ_BOOL(animateIcons); READ_BOOL(blinkColon); READ_BOOL(temperatureScale);
 #undef READ_BOOL
+    // Preserve old fullSize behavior when upgrading: false meant a combined compact page.
+    options.weatherLayout = constrain(config["weatherLayout"] | ((config["fullSize"] | true) ? 0 : 3), 0, 3);
     options.enabled &= numberInRange(config["latitude"], -90, 90) && numberInRange(config["longitude"], -180, 180);
+    options.clockPaletteSpeed = constrain(config["clockPaletteSpeed"] | 128, 0, 255);
     options.pageSeconds = constrain(config["pageSeconds"] | 5, 2, 60);
     options.clockSeconds = constrain(config["clockSeconds"] | 8, 2, 60);
     options.nightStart = constrain(config["nightStart"] | 22, 0, 23);
@@ -452,7 +589,7 @@ public:
       options.scaleColdC = cold; options.scaleMildC = mild; options.scaleHotC = hot;
     } // Invalid/nonascending scales preserve the last valid scale, avoiding division by zero.
 #define READ_COLOR(field) options.field = parseColor(config[#field] | "", defaults.field)
-    READ_COLOR(temperatureColor); READ_COLOR(coldColor); READ_COLOR(mildColor); READ_COLOR(hotColor);
+    READ_COLOR(weatherTextColor); READ_COLOR(temperatureColor); READ_COLOR(coldColor); READ_COLOR(mildColor); READ_COLOR(hotColor);
 #undef READ_COLOR
     const float newLat = isfinite(lat) && lat >= -90 && lat <= 90 ? lat : 0;
     const float newLon = isfinite(lon) && lon >= -180 && lon <= 180 ? lon : 0;
@@ -464,12 +601,17 @@ public:
     }
     latitude = newLat; longitude = newLon;
     pageEpoch = millis();
-    return config.containsKey("fullSize") && config.containsKey("hotColor");
+    return config.containsKey("clockPalette") && config.containsKey("weatherTextColor") && config.containsKey("clockPaletteSpeed");
   }
 
   // Explain units, precedence and diagnostic controls next to their settings.
   void appendConfigData() override {
-    oappend(F("addInfo('MatrixWeather:fullSize',1,'Alternate large clock and weather pages');"));
+    oappend(F("dd=addDropdown('MatrixWeather','weatherLayout');addOption(dd,'Alternate clock and weather',0);addOption(dd,'Clock above weather (16 rows)',1);addOption(dd,'Weather only',2);addOption(dd,'Compact side by side',3);"));
+    oappend(F("addInfo('MatrixWeather:weatherLayout',1,'Stacked needs a full 32x16 segment; 16H means only 8 effective rows');"));
+    oappend(F("addInfo('MatrixWeather:cycleWeather',1,'Cycle enabled weather pages below the clock; solar page shows both times');"));
+    oappend(F("addInfo('MatrixWeather:clockPalette',1,'Use the selected WLED palette for clock digits and colon');"));
+    oappend(F("addInfo('MatrixWeather:clockPaletteSpeed',1,'0 stationary; 1-255 slow to fast');"));
+    oappend(F("addInfo('MatrixWeather:weatherTextColor',1,'Weather labels and event times: #RRGGBB; temperatures have separate controls');"));
     oappend(F("addInfo('MatrixWeather:temperatureColor',1,'Fixed temperature color: #RRGGBB');"));
     oappend(F("addInfo('MatrixWeather:temperatureScale',1,'Blend cold/mild/hot colors; thresholds always Celsius');"));
     oappend(F("addInfo('MatrixWeather:scaleHotC',1,'Keep cold < mild < hot; colors use #RRGGBB');"));

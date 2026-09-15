@@ -1,0 +1,5 @@
+{
+  "name": "matrix_arcade",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}

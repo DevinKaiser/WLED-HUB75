@@ -1,6 +1,6 @@
 # Matrix Weather Clock
 
-ESP32 weather-clock usermod for a **32-column x 8-row** matrix. Select the
+ESP32 weather-clock usermod for a **32-column x 8-row or 16-row** matrix. Select the
 **Weather Clock** effect after enabling the module. It follows WLED's power,
 brightness, segment mapping, and clock timezone settings.
 
@@ -10,15 +10,16 @@ Flash the updated firmware, open **Config -> Usermods -> MatrixWeather**, and sa
 settings. Your existing location, enabled state, units, and page duration are retained.
 New options receive defaults automatically.
 
-**Full-size mode is now the default**, including on upgrade from the original
-compact version. It alternates a large clock with a large weather page. Uncheck
-`fullSize` to restore the original side-by-side layout. Temperature now has its own
+`weatherLayout` selects alternating clock/weather pages, a combined clock/weather
+page, or weather only. Alternating pages are the default. Existing `fullSize`
+settings migrate automatically: on becomes alternating, off becomes compact side by side.
+Panel height is detected from the segment. Temperature has its own
 `temperatureColor` setting (default white); the effect's segment color controls the
-clock and labels only. This replaces the original second-segment-color behavior.
+clock only; weather labels use `weatherTextColor`. This replaces the original second-segment-color behavior.
 
 Suggested starting settings:
 
-- `fullSize`: on; `clockSeconds`: 8; `pageSeconds`: 5.
+- `weatherLayout`: Alternate clock and weather; `clockSeconds`: 8; `pageSeconds`: 5.
 - `showSunrise`, `showSunset`, `temperatureScale`: on if wanted.
 - Choose `forecast24h`, `forecast3d`, or `forecast7d` independently; seven days takes
   precedence if both daily options are checked.
@@ -37,8 +38,9 @@ same timezone in WLED for consistent clock and weather dates.
 | `enabled` | false | Enable rendering and weather fetching |
 | `latitude`, `longitude` | 0, 0 | Decimal degrees; set your location before enabling |
 | `fahrenheit` | false | Display Fahrenheit instead of Celsius |
-| `fullSize` | true | Alternate large clock and large weather; false restores compact mode |
-| `clockSeconds` | 8 | Duration of each clock page, 2-60 seconds |
+| `weatherLayout` | 0 | Dropdown: 0 alternate clock/weather, 1 clock above weather (16 rows), 2 weather only, 3 compact side by side |
+| `cycleWeather` | false | In stacked mode, cycle enabled weather/date/forecast pages below the clock |
+| `clockSeconds` | 8 | Duration of each separate clock page, 2-60 seconds |
 | `pageSeconds` | 5 | Duration of each other page, 2-60 seconds |
 | `showSunrise` | false | Today's sunrise, up arrow and local HH:MM |
 | `showSunset` | false | Today's sunset, down arrow and local HH:MM |
@@ -56,14 +58,53 @@ same timezone in WLED for consistent clock and weather dates.
 Night dimming applies to the entire effect without changing the global WLED
 brightness. It waits for valid local time. WLED's normal power control still works.
 
-Full-size mode uses the built-in 8-pixel Console font. The clock reserves **25
+On an 8-row panel, separate pages use the built-in 8-pixel Console font. The clock reserves **25
 columns** and is centered. Current weather shows a 7x7 icon alongside the large
 rounded temperature. Negative and three-digit readings fit; extremely long readings
 omit the degree mark. Units are selected in settings rather than appended to each number.
 
-Compact mode retains **17 clock columns + 1 blank column + 14 weather columns**.
-The compact weather tile alternates its icon and temperature. Optional date, solar,
-feels-like, and forecast pages use the full panel even when compact mode is selected.
+On a 16-row panel, separate pages use **12-pixel text and native 14x14 weather
+icons**. The clock still reserves 25 columns. Weather uses 14 icon columns, one
+blank column, and 17 temperature columns. Very long negative Fahrenheit readings
+use a narrower font so the complete number fits.
+
+**Clock above weather (16 rows)** always puts the 25-column clock in the top eight
+rows and weather in the bottom eight. Enable `cycleWeather` to cycle the enabled
+solar, date, feels-like and forecast pages underneath it. With this option off,
+current conditions remain below the clock. Each lower page lasts `pageSeconds`;
+`clockSeconds` does not apply because the clock stays visible.
+
+Enable either `showSunrise` or `showSunset` to include a combined solar page in this
+cycle: both times appear together, sunrise above sunset, with orange up/down arrows.
+The solar times use compact 3-pixel-high digits to fit below the main clock.
+Enable `forecast24h`, `forecast3d` or `forecast7d` for the respective lower-band
+forecast cards. The hourly graph is limited to the lower eight rows.
+
+Stacked mode requires an effective **32x16 segment**. If it shows `16H`, WLED is
+reporting only eight effective rows: configure 2D width 32, height 16, and extend
+the effect segment over all 16 rows with grouping 1, spacing 0 and no mirroring.
+It no longer silently switches to a small side-by-side clock. The separate
+**Compact side by side** choice retains the original 17 clock columns + one blank
+column + 14 weather columns, alternating the weather icon and temperature.
+
+In alternating, weather-only and compact layouts, optional pages still use the
+full panel. Weather-only mode omits all clock pages.
+
+## Clock palette and weather text
+
+Enable `clockPalette` in Config -> Usermods -> MatrixWeather, then select a WLED
+palette such as Rainbow on the main page while Weather Clock is selected. The
+entire clock, including the colon, uses one palette color at a time and cycles
+through the palette together in every clock layout. Set
+`clockPaletteSpeed` to **0** to hold the first palette color, or **1-255** for slow to
+fast animation (default 128). With `clockPalette` off (the default), the clock
+uses the segment's primary color as before. Night dimming applies to both modes.
+
+`weatherTextColor` (default `#FFFFFF`) controls weather labels, dates, weekdays,
+forecast timestamps, and sunrise/sunset times independently of the clock.
+Solar arrows and condition icons retain their identifying colors. Missing-data
+indicators remain amber. Use `temperatureColor` or `temperatureScale` below for
+current, feels-like and forecast temperature numbers. `#000000` hides weather text.
 
 ## Temperature colors
 
@@ -101,8 +142,9 @@ these are not promises of exact +6/+12/+18/+24-hour offsets.
 
 Daily cards show the **weekday and condition icon**, then **L** with the day's low,
 then **H** with the high. Seven-day selection includes today through six days ahead.
-A clock page precedes every hourly and daily card group, so long rotations regularly
-return to the time. Every label/value has its own `pageSeconds` duration.
+A clock (or combined) page precedes every hourly and daily card group, except in
+weather-only mode. Every label/value has its own `pageSeconds` duration. The graph
+uses the extra vertical space on a 16-row panel.
 Missing or malformed forecast entries show `--`; they do not become zero forecasts.
 
 Sunrise/sunset pages show `--:--` if an event is unavailable, including polar day/night.
@@ -130,7 +172,8 @@ request may finish). Each icon stays for `pageSeconds` and is numbered `I01`-`I1
 14. Sunset
 
 The solar-time pages use compact up/down arrows beside their clocks; the test also
-shows the full solar icon artwork. Disable `iconTest` to resume the normal sequence.
+shows the full solar icon artwork. Icons use native 14x14 artwork on 16-row panels
+and 7x7 artwork on 8-row panels. Disable `iconTest` to resume the normal sequence.
 
 ## Original clock width verification
 
@@ -143,11 +186,11 @@ Custom fonts and rotated text may differ.
 | Tom Thumb (0) | 6 | 19 | 12 |
 | TinyUnicode (1) | 8 | 21 | 10 |
 | Console (2) | 8 | 26 | 5 |
-| C64 (3) | 9, too tall | 30 | 1 |
-| 5x12 (4) | 12, too tall | 26 | 5 |
+| C64 (3) | 9, requires 16 rows | 30 | 1 |
+| 5x12 (4) | 12, requires 16 rows | 26 | 5 |
 
 The normal `#HHMM0` token already has one colon character. This usermod draws a
-one-column colon: Tom Thumb becomes 17 columns, Console becomes 25. The original
+one-column colon: Tom Thumb becomes 17 columns, Console and 5x12 become 25. The original
 Scrolling Text effect and built-in fonts are unchanged.
 
 ## Build and matrix setup
@@ -164,9 +207,11 @@ Use the environment matching your ESP32 board. ESP8266 and builds with 2D disabl
 are unsupported. Run `npm ci`, `npm run build`, `npm test`, then
 `pio run -e esp32dev` with PlatformIO Core 6.1.14 or newer. Flash normally.
 
-Configure your panel as 32x8 with the correct wiring/serpentine orientation. Use a
+In WLED's 2D configuration, set **width 32 and height 8 or 16** with the correct
+wiring/serpentine orientation (256 or 512 LEDs respectively). Use a
 single full-panel segment with grouping 1, spacing 0, no transpose and no mirroring.
-The effective segment size must be 32x8; other sizes display black. Disable other
+The effective segment size must be 32x8 or 32x16; other sizes display black. No
+separate usermod height setting is needed. Disable other
 clock overlays to avoid drawing over the effect. Until NTP/manual time establishes
 a plausible date, the clock shows `--:--`.
 
@@ -211,8 +256,9 @@ cl /EHsc /std:c++17 /Itools/test-support tools/matrix-weather-render-test.cpp /F
 ```
 
 An optional JSON response path passed to `weather-test.exe` validates a complete
-provider fixture. Renderer checks cover all clock times, C/F extremes, compact gutter,
-all pages/icons, independent colors and intentional black. It also generates SVG
+provider fixture. Renderer checks cover both panel heights and all three layouts,
+all clock times, C/F extremes, gutters, all pages/icons, weather-only scheduling,
+missing weather with a visible combined clock, independent colors and intentional black. It also generates SVG
 previews under `.pio/`. The extraction script deliberately fails if its source
 boundaries change, avoiding silent tests of an outdated renderer.
 
