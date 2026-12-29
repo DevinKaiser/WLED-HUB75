@@ -2,6 +2,7 @@
 #pragma once
 #include "words.h"
 #include <soc/gdma_struct.h>
+#include <rom/cache.h>
 
 // LCD parallel mode follows the pinned HUB75 library's ESP32-S3 setup:
 // https://github.com/mrfaptastic/ESP32-HUB75-MatrixPanel-DMA/blob/f17fb7fe9d487e9643f919eb5aeedea8d9d1f8d7/src/platforms/esp32s3/gdma_lcd_parallel16.cpp
@@ -9,43 +10,58 @@
 namespace Sm16380 {
 struct Page {
   static constexpr unsigned CHUNK = 1920;
-  static constexpr unsigned COUNT = (WORDS + CHUNK - 1) / CHUNK;
+  static_assert((CHUNK * sizeof(uint16_t)) % 64 == 0, "PSRAM DMA alignment");
+  unsigned count = 0;
+  unsigned words = 0;
+  Layout layout;
   dma_descriptor_t* links = nullptr;
   bool stale = true;
 
-  // Allocate small internal blocks so the scan is independent of PSRAM traffic.
-  bool init() {
+  // One panel keeps its tested internal buffers. Larger chains require octal
+  // PSRAM for payloads, but all descriptors must remain in internal memory.
+  bool init(Layout geometry) {
+    layout = geometry;
+    const bool external = layout.panels > 1;
+    words = PREFIX + layout.stream();
+    if (external) words = (words + 31U) & ~31U;
+    count = (words + CHUNK - 1) / CHUNK;
     constexpr unsigned CAPS = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
-    links = static_cast<dma_descriptor_t*>(heap_caps_calloc(COUNT, sizeof(dma_descriptor_t), CAPS));
+    links = static_cast<dma_descriptor_t*>(heap_caps_calloc(count, sizeof(dma_descriptor_t), CAPS));
     if (!links) return false;
-    for (unsigned i = 0; i < COUNT; i++) {
+    for (unsigned i = 0; i < count; i++) {
       auto& link = links[i];
-      const unsigned bytes = 2 * std::min(CHUNK, WORDS - i * CHUNK);
-      link.buffer = heap_caps_malloc(bytes, CAPS);
+      const unsigned bytes = 2 * std::min(CHUNK, words - i * CHUNK);
+      link.buffer = external ? heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                             : heap_caps_malloc(bytes, CAPS);
       if (!link.buffer) return false;
       link.dw0.size = link.dw0.length = bytes;
       link.dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
-      link.dw0.suc_eof = i == COUNT - 1;
-      link.next = &links[(i + 1) % COUNT];
+      link.dw0.suc_eof = i == count - 1;
+      link.next = &links[(i + 1) % count];
     }
     return true;
   }
 
   // Only rewrite the register packet when the displayed pixels are unchanged.
   void fill(const uint8_t* frame) {
-    const unsigned end = stale ? WORDS : PREFIX + CONFIG_CLOCKS;
+    const unsigned end = stale ? words : PREFIX + layout.configClocks();
     for (unsigned base = 0; base < end; base += CHUNK) {
       auto* dst = static_cast<uint16_t*>(links[base / CHUNK].buffer);
       const unsigned limit = std::min(base + CHUNK, end);
-      for (unsigned i = base; i < limit; i++) *dst++ = sample(frame, i);
+      // Pad the last external block with quiet clocks before the next VSYNC.
+      for (unsigned i = base; i < limit; i++) *dst++ = i < PREFIX + layout.stream() ? sample(frame, i) : 0;
+      if (layout.panels > 1) {
+        const auto& link = links[base / CHUNK];
+        Cache_WriteBack_Addr(reinterpret_cast<uint32_t>(link.buffer), link.dw0.length);
+      }
     }
     stale = false;
   }
 
-  dma_descriptor_t& tail() { return links[COUNT - 1]; }
+  dma_descriptor_t& tail() { return links[count - 1]; }
 
   ~Page() {
-    if (links) for (unsigned i = 0; i < COUNT; i++) heap_caps_free(links[i].buffer);
+    if (links) for (unsigned i = 0; i < count; i++) heap_caps_free(links[i].buffer);
     heap_caps_free(links);
   }
 };
@@ -70,14 +86,19 @@ struct Output {
   }
 
   // Send a complete black frame before allowing the worker to publish colors.
-  bool begin(const uint8_t* frame) {
-    if (!pages[0].init() || !pages[1].init()) return false;
+  bool begin(const uint8_t* frame, Layout layout) {
+    if (!pages[0].init(layout) || !pages[1].init(layout)) return false;
     pages[0].fill(frame);
     gdma_channel_alloc_config_t config = {};
     config.direction = GDMA_CHANNEL_DIRECTION_TX;
     if (gdma_new_channel(&config, &channel) != ESP_OK) return false;
     if (gdma_connect(channel, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_LCD, 0)) != ESP_OK) return false;
     connected = true;
+    if (layout.panels > 1) {
+      gdma_transfer_ability_t ability = {};
+      ability.psram_trans_align = 64;
+      if (gdma_set_transfer_ability(channel, &ability) != ESP_OK) return false;
+    }
     gdma_strategy_config_t strategy = {};
     if (gdma_get_channel_id(channel, &id) != ESP_OK ||
         gdma_apply_strategy(channel, &strategy) != ESP_OK || gdma_reset(channel) != ESP_OK) return false;

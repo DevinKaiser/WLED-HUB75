@@ -10,15 +10,17 @@
 // Only the worker touches the waveform. WLED publishes the latest complete
 // RGB frame, so it never waits for a full scan or queues stale animation frames.
 struct BusHub75Matrix::Scanner {
+  const Sm16380::Layout layout;
   Sm16380::Output output;
   SemaphoreHandle_t lock = xSemaphoreCreateMutex();
   SemaphoreHandle_t stopped = xSemaphoreCreateBinary();
   TaskHandle_t task = nullptr;
-  uint8_t* frame = static_cast<uint8_t*>(p_malloc(Sm16380::STREAM));
-  CRGB* pending = static_cast<CRGB*>(p_malloc(4096 * sizeof(CRGB)));
+  uint8_t* frame = static_cast<uint8_t*>(p_malloc(layout.stream()));
+  CRGB* pending = static_cast<CRGB*>(p_malloc(layout.pixels() * sizeof(CRGB)));
   bool dirty = false;
   bool bgr = false;
   uint8_t brightness = 0;
+  explicit Scanner(Sm16380::Layout geometry) : layout(geometry) {}
 
   // Prime all protected registers with black before accepting image data.
   static void run(void* arg) {
@@ -29,13 +31,13 @@ struct BusHub75Matrix::Scanner {
     while (!ulTaskNotifyTake(pdTRUE, 0)) {
       if (ready && xSemaphoreTake(self.lock, 0) == pdTRUE) {
         if (self.dirty) {
-          encode(self.frame, self.pending, self.brightness, self.bgr);
+          encode(self.frame, self.pending, self.brightness, self.bgr, self.layout);
           self.output.pages[0].stale = self.output.pages[1].stale = true;
           self.dirty = false;
         }
         xSemaphoreGive(self.lock);
       }
-      configure(self.frame, reg);
+      configure(self.frame, reg, self.layout);
       if (!self.output.publish(self.frame)) {
         DEBUG_PRINTLN(F("SM16380 DMA handoff timeout"));
         while (!ulTaskNotifyTake(pdTRUE, portMAX_DELAY)) delay(1);
@@ -50,7 +52,7 @@ struct BusHub75Matrix::Scanner {
       delay(1);
     }
     // VSYNC commits the preceding payload, so send black twice.
-    pattern(self.frame, 0);
+    pattern(self.frame, 0, self.layout);
     self.output.pages[0].stale = self.output.pages[1].stale = true;
     if (self.output.publish(self.frame)) self.output.publish(self.frame);
     xSemaphoreGive(self.stopped);
@@ -70,24 +72,40 @@ struct BusHub75Matrix::Scanner {
   }
 };
 
-// This fixed serializer supports one 1/32-scan panel only.
-BusHub75Matrix::BusHub75Matrix(const BusConfig& bc) : Bus(bc.type, bc.start, bc.autoWhite, 4096) {
+// Only accept complete upright arrangements of 64x64, 1/32-scan tiles.
+BusHub75Matrix::BusHub75Matrix(const BusConfig& bc) : Bus(bc.type, bc.start, bc.autoWhite, bc.count) {
   _hasRgb = true;
   _hasWhite = false;
+  const Sm16380::Layout layout(bc.pins[2]);
   if (bc.type != TYPE_HUB75MATRIX_HS || bc.pins[0] != 64 || bc.pins[1] != 64 ||
-      bc.pins[2] != 1 || bc.pins[3] != 1 || bc.pins[4] != 1 || bc.count != 4096) {
-    DEBUG_PRINTLN(F("SM16380 requires 64x64 HS, one panel and 4096 pixels"));
+      !layout.valid(bc.pins[3], bc.pins[4]) || bc.count != layout.pixels() ||
+      bc.start + layout.pixels() > MAX_LEDS) {
+    DEBUG_PRINTLN(F("SM16380 requires 64x64 HS panels in a 1x1, 2x1 or 2x2 layout"));
     return;
   }
+  if (layout.panels > 1) {
+    // The Arduino 2.x / IDF 4.4 SDK names the SoC capability SOC_PSRAM_DMA_CAPABLE.
+    #if CONFIG_SPIRAM_MODE_OCT && (SOC_PSRAM_DMA_CAPABLE || CONFIG_SOC_PSRAM_DMA_CAPABLE)
+    if (!psramFound() || ESP.getPsramSize() == 0) {
+      errorFlag = ERR_LOW_MEM;
+      return;
+    }
+    #else
+    DEBUG_PRINTLN(F("SM16380 chains require DMA-capable octal PSRAM"));
+    return;
+    #endif
+  }
   mxconfig.mx_width = mxconfig.mx_height = 64;
-  mxconfig.chain_length = 1;
+  mxconfig.chain_length = layout.panels;
+  _rows = bc.pins[3];
+  _cols = bc.pins[4];
   mxconfig.gpio = IDD1027_PINS;
   int8_t pins[PIN_COUNT];
   memcpy(pins, &mxconfig.gpio, sizeof(pins));
   _pinsOwned = PinManager::allocateMultiplePins(pins, PIN_COUNT, PinOwner::HUB75, true);
   if (!_pinsOwned) return;
 
-  _scanner = new(std::nothrow) Scanner;
+  _scanner = new(std::nothrow) Scanner(layout);
   _ledBuffer = static_cast<CRGB*>(allocate_buffer(_len * sizeof(CRGB), BFRALLOC_PREFER_PSRAM | BFRALLOC_CLEAR));
   if (!_scanner || !_scanner->frame || !_scanner->pending || !_scanner->lock || !_scanner->stopped || !_ledBuffer) {
     errorFlag = ERR_LOW_MEM;
@@ -96,9 +114,9 @@ BusHub75Matrix::BusHub75Matrix(const BusConfig& bc) : Bus(bc.type, bc.start, bc.
   }
   _order = bc.colorOrder == COL_ORDER_BGR ? COL_ORDER_BGR : COL_ORDER_RGB;
   _scanner->bgr = _order == COL_ORDER_BGR;
-  Sm16380::pattern(_scanner->frame, 0);
-  Sm16380::configure(_scanner->frame, 0);
-  if (!_scanner->output.begin(_scanner->frame)) {
+  Sm16380::pattern(_scanner->frame, 0, layout);
+  Sm16380::configure(_scanner->frame, 0, layout);
+  if (!_scanner->output.begin(_scanner->frame, layout)) {
     DEBUG_PRINTLN(F("SM16380 DMA initialization failed"));
     cleanup();
     return;

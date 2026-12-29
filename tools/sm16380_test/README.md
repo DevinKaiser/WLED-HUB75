@@ -23,13 +23,69 @@ HUB75 Half Scan output with 4096 pixels, geometry `[64,64,1,1,1]` and RGB order.
 The default matrix is 64 × 64, horizontal, top left, progressive. Startup
 brightness defaults to 8/255. Saved outputs, matrix settings and startup
 brightness take precedence. Check these before testing an existing installation.
-Other panel sizes, chains and quarter scan are unsupported on this target.
+Use only upright 64 × 64 half-scan modules. One, two or four modules can
+share one ribbon chain. The controller goes to the **top left**, then
+top right, bottom right and bottom left. Leave the lower modules upright.
+
+### Check switching between raw pixels and effects
+
+On a controller with the HUB75 Row Test preset, keep brightness at 16 or
+lower. Select Matrix Test 2x1, then recall Row Test once. The row pattern
+should appear on the first press. In `/json/state`, segment 0 should have
+`frz:true` because the preset writes individual pixels with `i`.
+
+Select Matrix Test 2x1 once. Expect two numbered boxes and `frz:false`.
+Repeat with World Map Sun, then with Solid (the same mode ID as Row Test).
+The picker should resume rendering even when the mode ID stays the same.
+On the SM16380 build, a frozen segment with all three colors black gets
+WLED's default primary color when leaving the test via the effect picker.
+To keep a segment paused when setting an effect via JSON, send `frz:true`
+in the same segment object.
+
+### Setting up a chain
+
+In **LED Preferences**, use one HUB75 Half Scan output, start 0, panel
+dimensions 64 × 64. Set the count and rows × columns from the table, save
+and reboot. Under **2D Configuration** use **one logical panel** with the
+canvas dimensions below, starting at top left, horizontal and progressive.
+The driver handles the cable turn. Do not also enable serpentine mapping.
+Use a segment spanning the entire canvas and check any boot preset bounds.
+
+| Layout | Panels | Rows × columns | Output geometry | Canvas | Pixels |
+| --- | ---: | --- | --- | --- | ---: |
+| 1×1 | 1 | 1 × 1 | `[64,64,1,1,1]` | 64 × 64 | 4,096 |
+| 2×1 | 2 | 1 × 2 | `[64,64,2,1,2]` | 128 × 64 | 8,192 |
+| 2×2 | 4 | 2 × 2 | `[64,64,4,2,2]` | 128 × 128 | 16,384 |
+
+Chains require working octal PSRAM. DMA descriptors stay in internal RAM.
+Each external buffer uses 139,584 bytes for two panels or 270,656 bytes for
+four. At 8 MHz the nominal complete frame rates are about 115 and 59 Hz.
+These are calculated rates. Chained output has been checked in software,
+and still needs physical verification.
+
+### Checking a logical layout
+
+Select a full 2D segment and search Effects for **Matrix Test**. The picker
+shows Solid and effects marked as 2D-capable, including dual-mode effects.
+Strip-only modes remain available for strip segments and existing presets.
+
+| Effect | Expected arrangement for 64 × 64 tiles |
+| --- | --- |
+| Matrix Test 2x1 (223) | 128 × 64 with red 1 and green 2 from left to right |
+| Matrix Test 2x2 (224) | 128 × 128 with blue 3 and amber 4 below 1 and 2 |
+
+Numbers are white and the borders identify each tile by color. Each white
+corner belongs at the top left. The bottom bars run red, green, blue, white.
+Enable **Sweep** to follow the crosshair across the seams. A line should
+continue on the adjacent tile without flipping or jumping. The effects divide
+the current segment into equal regions, so a single 64 × 64 display previews
+the layout. They do not change the configured output or wire up extra panels.
 
 The standalone [GPIO test](../../wled00/src/sm16380/scan.h) worked at normal
 speed and flickered with extra delays. Under WLED, software refresh produced
 intermittent bright bands. The [DMA driver](../../wled00/src/sm16380/dma.h)
 uses the S3 LCD peripheral to clock the equivalent sequence at 8 MHz with
-binary A–E. Two internal RAM buffers hold 37,016 words each (148,064 bytes
+binary A–E. For one panel, two internal RAM buffers hold 37,016 words each (148,064 bytes
 total, plus descriptors). Hardware repeats complete scans while WLED prepares
 new pixels. The nominal scan rate is about 216 Hz, independent of WLED's
 reported animation FPS. Check low-brightness solids, moving text and off/on

@@ -13,7 +13,7 @@ inline uint16_t sample(const uint8_t* frame, unsigned clock) {
     return clock >= 52 && clock < 64 ? GCLK : 0;
   }
   const unsigned i = clock - PREFIX;
-  return frame[i] | (((i / PERIOD) % ROWS) << 8);
+  return frame[i] | (((i / PERIOD + 1) % ROWS) << 8);
 }
 } // namespace Sm16380
 // AI: end

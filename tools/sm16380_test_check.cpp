@@ -4,6 +4,49 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <vector>
+
+// Independently decode the cascade from farthest to nearest. Each tile is
+// upright even though the bottom cable travels right to left.
+static void checkChain(unsigned count) {
+  using namespace Sm16380;
+  const Layout layout(count);
+  assert(layout.valid(count / 2, 2));
+  assert(!layout.valid(1, 1) && !Layout(3).valid(1, 3));
+  const unsigned clocks = 64 * count;
+  std::vector<uint8_t> frame(layout.stream());
+  struct Color { uint8_t r,g,b; };
+  std::vector<Color> pixels(count * 4096);
+  for (unsigned i = 0; i < pixels.size(); i++) pixels[i] = {uint8_t(i%128), uint8_t(i/128), 255};
+  pattern(frame.data(), 0, layout);
+  configure(frame.data(), 0, layout);
+  encode(frame.data(), pixels.data(), 255, false, layout);
+  const unsigned regs[] = {0xaa, 0x1aa, 0x21f, 0x55, 0x155};
+  for (unsigned i = 0; i < frame.size(); i++) {
+    assert(bool(frame[i] & GCLK) == (i%128 >= 28 && i%128 < 32));
+    if (i < 5 * clocks) {
+      assert(bool(frame[i] & LAT) == (i%clocks >= clocks - 5));
+      assert((frame[i] & RGB) == ((regs[i/clocks] & (0x8000U >> (i%16))) ? RGB : 0));
+    } else {
+      assert(bool(frame[i] & LAT) == (i < 517 * clocks && i%clocks == clocks - 1));
+      if (i >= 517 * clocks) assert(!(frame[i] & RGB));
+    }
+  }
+  const unsigned cableOrder[] = {0,1,3,2};
+  for (unsigned slot = 0; slot < count; ++slot) {
+    const unsigned tile = cableOrder[count - 1 - slot];
+    for (unsigned y = 0; y < 64; y++) for (unsigned x = 0; x < 64; x++) {
+      const unsigned offset = (5 + (y%32)*16 + x%16)*clocks + slot*64 + (x/16)*16;
+      const unsigned expected[] = {x + (tile%2)*64, y + (tile/2)*64, 255};
+      for (unsigned lane = 0; lane < 3; lane++) {
+        unsigned word = 0;
+        for (unsigned bit = 0; bit < 16; bit++)
+          word = word*2 + ((frame[offset+bit] >> (lane + (y/32)*3)) & 1);
+        assert(word == (expected[lane]*16383 + 127)/255);
+      }
+    }
+  }
+}
 
 // Decode each physical lane from the outgoing chip and channel order.
 static unsigned decode(const uint8_t* frame, unsigned x, unsigned y, unsigned color) {
@@ -92,5 +135,8 @@ int main() {
     }
   }
   puts("Matched diagnostic stripe stream and all 4096 RGB/BGR pixels.");
+  checkChain(2);
+  checkChain(4);
+  puts("Verified every upright pixel, latch and row clock on two and four panels.");
 }
 // AI: end

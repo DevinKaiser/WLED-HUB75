@@ -18,23 +18,50 @@ constexpr unsigned CONFIG_CLOCKS = 5 * 64, DATA_CLOCKS = ROWS * 16 * 64;
 constexpr unsigned STREAM = ((CONFIG_CLOCKS + DATA_CLOCKS + SCAN - 1) / SCAN) * SCAN;
 constexpr uint8_t RGB = 63, LAT = 64, GCLK = 128;
 
+// Each extra panel adds four cascaded 16-bit devices per lane. Round up to
+// complete address scans so the next VSYNC always starts at row zero.
+struct Layout {
+  unsigned panels;
+  constexpr Layout(unsigned count = 1) : panels(count) {}
+  constexpr unsigned clocks() const { return 64 * panels; }
+  constexpr unsigned configClocks() const { return CONFIG_CLOCKS * panels; }
+  constexpr unsigned stream() const { return DATA_CLOCKS * panels + SCAN; }
+  constexpr unsigned pixels() const { return 4096 * panels; }
+  constexpr unsigned width() const { return panels == 1 ? 64 : 128; }
+  constexpr bool valid(unsigned rows, unsigned cols) const {
+    return (panels == 1 && rows == 1 && cols == 1) ||
+           (panels == 2 && rows == 1 && cols == 2) ||
+           (panels == 4 && rows == 2 && cols == 2);
+  }
+
+  // The farthest panel receives the first words. Cable order is TL, TR,
+  // BR, BL with all modules upright. Reverse tile order, never local pixels.
+  unsigned topIndex(unsigned x, unsigned y) const {
+    const unsigned cable = panels - 1 - x / 64;
+    const unsigned row = cable / 2;
+    const unsigned col = (cable & 1) ^ row;
+    return (row * 64 + y) * width() + col * 64 + x % 64;
+  }
+};
+
 // Each byte describes six color lanes, LAT and GCLK at one rising DCLK edge.
 // One command spans four cascaded 16-bit devices on each of the six lanes.
-inline void command(uint8_t* dst, uint16_t word) {
-  for (unsigned i = 0; i < 64; i++) {
-    dst[i] = ((word & (0x8000U >> (i % 16))) ? RGB : 0) | (i >= 59 ? LAT : 0);
+inline void command(uint8_t* dst, uint16_t word, unsigned clocks) {
+  for (unsigned i = 0; i < clocks; i++) {
+    dst[i] = ((word & (0x8000U >> (i % 16))) ? RGB : 0) | (i >= clocks - 5 ? LAT : 0);
   }
 }
 
 // Load one protected register per refresh, then run the row clock through
 // the data stream and its padding until a complete 32-address scan ends.
-inline void configure(uint8_t* frame, unsigned index) {
-  command(frame, 0x00aa);
-  command(frame + 64, 0x01aa);
-  command(frame + 128, CONFIG[index % REGISTER_COUNT]);
-  command(frame + 192, 0x0055);
-  command(frame + 256, 0x0155);
-  for (unsigned i = 28; i < CONFIG_CLOCKS; i += PERIOD) {
+inline void configure(uint8_t* frame, unsigned index, Layout layout = {}) {
+  const unsigned clocks = layout.clocks();
+  command(frame, 0x00aa, clocks);
+  command(frame + clocks, 0x01aa, clocks);
+  command(frame + 2 * clocks, CONFIG[index % REGISTER_COUNT], clocks);
+  command(frame + 3 * clocks, 0x0055, clocks);
+  command(frame + 4 * clocks, 0x0155, clocks);
+  for (unsigned i = 28; i < layout.configClocks(); i += PERIOD) {
     for (unsigned j = 0; j < 4; j++) frame[i+j] |= GCLK;
   }
 }
@@ -43,15 +70,16 @@ inline void configure(uint8_t* frame, unsigned index) {
 // channel in succession, with upper and lower half rows sent in parallel.
 // See DMD_SPWM_Driver_RP.h (above), grayscale transfer loop.
 template<class Pixel>
-inline void encode(uint8_t* frame, const Pixel* pixels, uint8_t brightness, bool bgr) {
+inline void encode(uint8_t* frame, const Pixel* pixels, uint8_t brightness, bool bgr, Layout layout = {}) {
   uint16_t scale[256];
   for (unsigned i = 0; i < 256; i++) scale[i] = uint16_t((i * brightness * 16383U + 32512U) / 65025U);
-  unsigned pos = CONFIG_CLOCKS;
+  unsigned pos = layout.configClocks();
   for (unsigned y = 0; y < ROWS; y++) {
     for (unsigned channel = 0; channel < 16; channel++) {
-      for (unsigned x = channel; x < 64; x += 16) {
-        const Pixel& top = pixels[y * 64 + x];
-        const Pixel& bottom = pixels[(y + ROWS) * 64 + x];
+      for (unsigned x = channel; x < layout.clocks(); x += 16) {
+        const unsigned topIndex = layout.topIndex(x, y);
+        const Pixel& top = pixels[topIndex];
+        const Pixel& bottom = pixels[topIndex + ROWS * layout.width()];
         const uint16_t lanes[] = {
           scale[bgr ? top.b : top.r], scale[top.g], scale[bgr ? top.r : top.b],
           scale[bgr ? bottom.b : bottom.r], scale[bottom.g], scale[bgr ? bottom.r : bottom.b]
@@ -69,14 +97,15 @@ inline void encode(uint8_t* frame, const Pixel* pixels, uint8_t brightness, bool
 
 // Sparse stripes keep the number of commanded LEDs low. Every fourth
 // channel is selected in all four devices, independently of chain order.
-inline void pattern(uint8_t* frame, uint8_t lanes) {
-  for (unsigned i = CONFIG_CLOCKS; i < STREAM; i++) {
-    const unsigned pixelClock = i - CONFIG_CLOCKS;
-    const bool active = pixelClock < DATA_CLOCKS;
-    const bool stripe = (pixelClock / 64) % 4 == 0;
+inline void pattern(uint8_t* frame, uint8_t lanes, Layout layout = {}) {
+  const unsigned clocks = layout.clocks();
+  for (unsigned i = layout.configClocks(); i < layout.stream(); i++) {
+    const unsigned pixelClock = i - layout.configClocks();
+    const bool active = pixelClock < DATA_CLOCKS * layout.panels;
+    const bool stripe = (pixelClock / clocks) % 4 == 0;
     // MSB first, 0x0200 is a low level in the reference 14-bit mode.
     uint8_t value = active && stripe && pixelClock % 16 == 6 ? lanes : 0;
-    if (active && pixelClock % 64 == 63) value |= LAT;
+    if (active && pixelClock % clocks == clocks - 1) value |= LAT;
     if (i % PERIOD >= 28 && i % PERIOD < 32) value |= GCLK;
     frame[i] = value;
   }
