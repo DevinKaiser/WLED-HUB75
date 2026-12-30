@@ -80,10 +80,16 @@ inline void encode(uint8_t* frame, const Pixel* pixels, uint8_t brightness, bool
         const unsigned topIndex = layout.topIndex(x, y);
         const Pixel& top = pixels[topIndex];
         const Pixel& bottom = pixels[topIndex + ROWS * layout.width()];
-        const uint16_t lanes[] = {
+        uint16_t lanes[] = {
           scale[bgr ? top.b : top.r], scale[top.g], scale[bgr ? top.r : top.b],
           scale[bgr ? bottom.b : bottom.r], scale[bottom.g], scale[bgr ? bottom.r : bottom.b]
         };
+        if (y == 0) for (unsigned i = 0; i < 6; i++) {
+          const unsigned boost = i % 3 == 1 ? 16 : 64; // lanes 1 and 4 are green
+          const unsigned v = lanes[i];
+          const unsigned out = v + (v < boost ? v : boost);
+          lanes[i] = out > 16383 ? 16383 : out;
+        }
         for (unsigned bit = 16; bit--;) {
           uint8_t value = 0;
           for (unsigned lane = 0; lane < 6; lane++) value |= ((lanes[lane] >> bit) & 1U) << lane;
