@@ -6,6 +6,9 @@
 #error "SM16380 requires the ESP32-S3 IDD1027 wiring"
 #endif
 
+std::atomic<int> BusHub75Matrix::requestedTest{Sm16380::AUTO_RECOVERY};
+std::atomic<int> BusHub75Matrix::appliedTest{INT_MIN};
+
 // Hardware repeats the last complete scan even when WLED or Wi-Fi is busy.
 // Only the worker touches the waveform. WLED publishes the latest complete
 // RGB frame, so it never waits for a full scan or queues stale animation frames.
@@ -26,9 +29,14 @@ struct BusHub75Matrix::Scanner {
   static void run(void* arg) {
     using namespace Sm16380;
     Scanner& self = *static_cast<Scanner*>(arg);
-    unsigned reg = 1;
-    bool ready = false;
+    // The single IDD1027 output retains its one-shot timer across bus rebuilds.
+    static PanelRecovery recovery;
+    BootSequence boot;
+    boot.page++; // Output::begin already completed the first black page.
+    unsigned reg = boot.reg();
+    bool reference = Startup(boot.profile()).reference;
     while (!ulTaskNotifyTake(pdTRUE, 0)) {
+      const bool ready = boot.ready();
       if (ready && xSemaphoreTake(self.lock, 0) == pdTRUE) {
         if (self.dirty) {
           encode(self.frame, self.pending, self.brightness, self.bgr, self.layout);
@@ -37,22 +45,29 @@ struct BusHub75Matrix::Scanner {
         }
         xSemaphoreGive(self.lock);
       }
-      configure(self.frame, reg, self.layout);
-      if (!self.output.publish(self.frame)) {
+      const int test = ready ? recovery.selectProfile(millis(), requestedTest.load()) : boot.profile();
+      const Startup profile(test);
+      // Send the changed register immediately on both entry and exit.
+      if (!ready) reg = boot.reg();
+      else if (reference != profile.reference) reg = REGISTER_16_INDEX;
+      reference = profile.reference;
+      configure(self.frame, reg, self.layout, reference);
+      if (!self.output.publish(self.frame, test)) {
+        appliedTest.store(INT_MIN);
         DEBUG_PRINTLN(F("SM16380 DMA handoff timeout"));
         while (!ulTaskNotifyTake(pdTRUE, portMAX_DELAY)) delay(1);
         xSemaphoreGive(self.stopped);
         vTaskDelete(nullptr);
         return;
       }
-      if (++reg == REGISTER_COUNT) {
-        reg = 0;
-        ready = true;
-      }
+      if (!ready) boot.page++;
+      if (boot.ready()) appliedTest.store(test);
+      reg = (reg + 1) % REGISTER_COUNT;
       delay(1);
     }
     // VSYNC commits the preceding payload, so send black twice.
     pattern(self.frame, 0, self.layout);
+    configure(self.frame, REGISTER_16_INDEX, self.layout);
     self.output.pages[0].stale = self.output.pages[1].stale = true;
     if (self.output.publish(self.frame)) self.output.publish(self.frame);
     xSemaphoreGive(self.stopped);
@@ -159,6 +174,8 @@ void BusHub75Matrix::show() {
 void BusHub75Matrix::cleanup() {
   _valid = false;
   delete _scanner;
+  appliedTest.store(INT_MIN);
+  requestedTest.store(Sm16380::AUTO_RECOVERY);
   _scanner = nullptr;
   d_free(_ledBuffer);
   _ledBuffer = nullptr;

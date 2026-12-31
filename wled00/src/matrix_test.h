@@ -3,6 +3,21 @@
 #include <stdint.h>
 
 namespace MatrixTest {
+// Hold a logical pixel or row, or advance from it in raster order.
+template<class Pixel>
+void probe(unsigned width, unsigned height, unsigned x, unsigned y, unsigned step, bool fullRow, uint32_t color, Pixel pixel) {
+  if (!width || !height) return;
+  x = x < width ? x : width - 1;
+  y = y < height ? y : height - 1;
+  if (fullRow) {
+    y = (y + step) % height;
+    for (unsigned col = 0; col < width; col++) pixel(col, y, color);
+  } else {
+    const unsigned index = y * width + x + step;
+    pixel(index % width, (index / width) % height, color);
+  }
+}
+
 // Draw in logical coordinates so WLED's matrix mapping remains under test.
 // Each tile has a colored perimeter, white origin, number and RGBW strip.
 template<class Pixel>

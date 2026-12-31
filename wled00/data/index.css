@@ -437,6 +437,44 @@ button {
 	font-size: small;
 }
 
+#eyeControls {
+	display: flex;
+	align-items: center;
+	justify-content: space-evenly;
+	background: var(--c-2);
+	border-radius: 16px;
+	padding: 8px;
+}
+#eyeControls button {
+	display: block;
+	margin: 4px auto;
+}
+#eyeAwake[aria-pressed=true] {
+	outline: 2px solid currentColor;
+}
+#eyePad {
+	position: relative;
+	width: 120px;
+	height: 84px;
+	border: 1px solid currentColor;
+	border-radius: 10px;
+	background: linear-gradient(currentColor,currentColor) center/1px 100% no-repeat,
+		linear-gradient(currentColor,currentColor) center/100% 1px no-repeat;
+	touch-action: none;
+	cursor: crosshair;
+}
+#eyePad span {
+	position: absolute;
+	left: var(--x,50%);
+	top: var(--y,50%);
+	transform: translate(-50%,-50%);
+	width: 13px;
+	height: 13px;
+	border-radius: 50%;
+	background: currentColor;
+	box-shadow: 0 0 0 2px var(--c-2);
+}
+
 .slider {
 	/*max-width: 300px;*/
 	/* margin: 5px auto; add 5px; if you want some vertical space but looks ugly */

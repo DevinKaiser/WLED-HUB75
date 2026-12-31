@@ -40,4 +40,28 @@ test('matrix picker hides strip modes without losing IDs or Solid', () => {
 	context.segLmax = 1;
 	assert.deepEqual(visible(), [0,2]);
 });
+// Exercise the same direction pad used by both WLED interfaces.
+test('eye controls restore seconds and send paired gaze coordinates', () => {
+	const js = fs.readFileSync(path.join(__dirname, '../wled00/data/index.js'), 'utf8');
+	const pad = {dataset:{},style:{setProperty(){}},hasPointerCapture(){return false},setPointerCapture(){}};
+	const controls = {eyePad:pad,eyeSeconds:{},eyeAwake:{setAttribute(){}},checkO1:{checked:false},
+		sliderSpeed:{value:'128'},sliderC1:{value:'128'},sliderC2:{value:'128'}};
+	let command;
+	const context = {gId:id=>controls[id],requestJson:obj=>command=JSON.stringify(obj.seg)};
+	vm.runInNewContext(js.slice(js.indexOf('function aimEyes('),js.indexOf('function setEffectParameters(')),context);
+	context.updateEyeControls();
+	assert.equal(controls.eyeSeconds.value,5);
+	for (let seconds=1;seconds<=10;seconds++) {
+		controls.sliderSpeed.value = String(seconds);
+		context.updateEyeControls();
+		assert.equal(controls.eyeSeconds.value,seconds);
+	}
+	pad.onkeydown({key:'ArrowLeft',preventDefault(){}});
+	assert.deepEqual(JSON.parse(command),{c1:112,c2:128,o1:true});
+	pad.getBoundingClientRect = ()=>({left:20,top:10,width:120,height:84});
+	pad.onpointerdown({type:'pointerdown',pointerId:1,clientX:140,clientY:10,timeStamp:200});
+	assert.deepEqual(JSON.parse(command),{c1:255,c2:0,o1:true});
+	context.aimEyes(128,128);
+	assert.deepEqual(JSON.parse(command),{c1:128,c2:128,o1:true});
+});
 // AI: end

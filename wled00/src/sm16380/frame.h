@@ -13,6 +13,9 @@ constexpr uint16_t CONFIG[] = {
   0x1a03, 0x1b14, 0x1c12, 0x1d00, 0x1e00, 0x1f0c
 };
 constexpr unsigned REGISTER_COUNT = sizeof(CONFIG) / sizeof(CONFIG[0]);
+// Compare only the word that differs in board707's SM16380SH table (link above).
+constexpr unsigned REGISTER_16_INDEX = 0x16 - 2;
+static_assert(CONFIG[REGISTER_16_INDEX] == 0x1600, "Check SM16380SH baseline");
 constexpr unsigned ROWS = 32, PERIOD = 128, SCAN = PERIOD * ROWS;
 constexpr unsigned CONFIG_CLOCKS = 5 * 64, DATA_CLOCKS = ROWS * 16 * 64;
 constexpr unsigned STREAM = ((CONFIG_CLOCKS + DATA_CLOCKS + SCAN - 1) / SCAN) * SCAN;
@@ -54,11 +57,12 @@ inline void command(uint8_t* dst, uint16_t word, unsigned clocks) {
 
 // Load one protected register per refresh, then run the row clock through
 // the data stream and its padding until a complete 32-address scan ends.
-inline void configure(uint8_t* frame, unsigned index, Layout layout = {}) {
+inline void configure(uint8_t* frame, unsigned index, Layout layout = {}, bool reference = false) {
   const unsigned clocks = layout.clocks();
   command(frame, 0x00aa, clocks);
   command(frame + clocks, 0x01aa, clocks);
-  command(frame + 2 * clocks, CONFIG[index % REGISTER_COUNT], clocks);
+  const unsigned reg = index % REGISTER_COUNT;
+  command(frame + 2 * clocks, reference && reg == REGISTER_16_INDEX ? 0x1630 : CONFIG[reg], clocks);
   command(frame + 3 * clocks, 0x0055, clocks);
   command(frame + 4 * clocks, 0x0155, clocks);
   for (unsigned i = 28; i < layout.configClocks(); i += PERIOD) {
@@ -80,16 +84,10 @@ inline void encode(uint8_t* frame, const Pixel* pixels, uint8_t brightness, bool
         const unsigned topIndex = layout.topIndex(x, y);
         const Pixel& top = pixels[topIndex];
         const Pixel& bottom = pixels[topIndex + ROWS * layout.width()];
-        uint16_t lanes[] = {
+        const uint16_t lanes[] = {
           scale[bgr ? top.b : top.r], scale[top.g], scale[bgr ? top.r : top.b],
           scale[bgr ? bottom.b : bottom.r], scale[bottom.g], scale[bgr ? bottom.r : bottom.b]
         };
-        if (y == 0) for (unsigned i = 0; i < 6; i++) {
-          const unsigned boost = i % 3 == 1 ? 16 : 64; // lanes 1 and 4 are green
-          const unsigned v = lanes[i];
-          const unsigned out = v + (v < boost ? v : boost);
-          lanes[i] = out > 16383 ? 16383 : out;
-        }
         for (unsigned bit = 16; bit--;) {
           uint8_t value = 0;
           for (unsigned lane = 0; lane < 6; lane++) value |= ((lanes[lane] >> bit) & 1U) << lane;

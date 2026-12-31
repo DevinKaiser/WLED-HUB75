@@ -7,6 +7,7 @@
 #include <string>
 #include "../usermods/matrix_arcade/arcade.h"
 #include "../usermods/matrix_arcade/canada_flag.h"
+#include "../usermods/matrix_arcade/sleepy_eyes.h"
 struct Canvas {
   int width = 32, height = 16;
   uint32_t pixels[16][32] = {};
@@ -21,6 +22,89 @@ uint64_t hash(const Canvas& c) {
   return value;
 }
 int main() {
+  struct WideCanvas {
+    int width = 128, height = 64;
+    uint32_t pixels[64][128] = {};
+    // Reject any draw outside the two-panel display.
+    void pixel(int x, int y, uint32_t color) {
+      assert(x >= 0 && x < width && y >= 0 && y < height);
+      pixels[y][x] = color;
+    }
+  };
+  // Force, interrupt, reopen, hold and release before returning to automatic timing.
+  uint32_t start = 0;
+  uint16_t mode = MatrixArcade::Automatic;
+  const auto aperture = [&](uint32_t now, bool force) {
+    return MatrixArcade::lidOpening(MatrixArcade::eyeTime(now,start,mode,1000,force));
+  };
+  assert(aperture(200,true) == 0);
+  assert(aperture(350,false) == 150);
+  assert(aperture(400,true) == 100);
+  assert(aperture(650,true) == 350 && aperture(10000,true) == 350);
+  assert(aperture(10000,false) == 350 && aperture(10175,false) == 175);
+  assert(aperture(10350,false) == 0 && mode == MatrixArcade::Automatic);
+  assert(aperture(11350,false) == 0 && aperture(11450,false) == 100);
+  for (bool reverse : {false, true}) {
+    WideCanvas asleep, looking, closed, manual;
+    MatrixArcade::sleepyEyes(asleep, -1, reverse, 0xFF0080, 0x00FF00);
+    MatrixArcade::sleepyEyes(looking, 1200, reverse, 0xFF0080, 0x00FF00);
+    MatrixArcade::sleepyEyes(closed, MatrixArcade::AWAKE_MS, reverse, 0xFF0080, 0x00FF00);
+    MatrixArcade::sleepyEyes(manual, 350, reverse, 0xFF0080, 0x00FF00, true, 255, 0);
+    for (int x : {32, 96}) {
+      assert(asleep.pixels[38][x] == 0xFF0080 && !asleep.pixels[32][x]);
+      assert(looking.pixels[32][x] == 0x00FF00);
+      assert(looking.pixels[32][x + (reverse ? -10 : 10)] == 0x020409);
+      assert(closed.pixels[38][x] && !closed.pixels[32][x]);
+      assert(manual.pixels[24][x+12] == 0x020409);
+    }
+    MatrixArcade::Controls wide{0,255,255,128,reverse,true,0x2030A0};
+    WideCanvas flag;
+    wide.scenery = false;
+    MatrixArcade::canadaFlag(flag,0,wide);
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++)
+      assert(flag.pixels[y][x] == flag.pixels[y][127-x]);
+    assert(flag.pixels[0][63] == 0xFFFFFF && flag.pixels[6][63] == 0xFF0000);
+    assert(flag.pixels[55][63] == 0xFF0000 && flag.pixels[55][60] == 0xFFFFFF);
+    wide.scenery = true;
+    int wallCount = 0;
+    for (int step = 0; step < 1024; step++) {
+      WideCanvas maze;
+      MatrixArcade::pacman(maze,step*55,wide);
+      // The first ghost turns blue on its original side as the chase reverses.
+      if (step == 0 || step == 512)
+        assert(maze.pixels[reverse ? 22 : 38][reverse ? 24 : 8] == (step ? 0x2020FF : 0xFF2020));
+      int walls = 0, yellow = 0;
+      for (auto& row : maze.pixels) for (auto color : row) {
+        walls += color == wide.accent;
+        yellow += color == 0xFFFF00;
+      }
+      if (!step) wallCount = walls;
+      assert(walls > 640 && walls == wallCount && yellow > 15 && yellow < 49);
+    }
+    MatrixArcade::Controls moving{0,0,0,0,reverse,true,0x2030A0};
+    MatrixArcade::InvadersState wave{};
+    for (int sub = 0; sub < 4; sub++) {
+      WideCanvas barrels, aliens;
+      MatrixArcade::kong(barrels,10*210+sub*53,moving);
+      assert(barrels.pixels[16][40+sub] == 0xD06010 && !barrels.pixels[16][39+sub]);
+      MatrixArcade::invaders(aliens,(reverse ? 30 : 11)*200+sub*50,moving,wave);
+      const int left = 12 + (reverse ? -sub : sub);
+      assert(aliens.pixels[0][left] == moving.accent && !aliens.pixels[0][left-1]);
+    }
+    // The moving pipe should advance one physical column per quarter tick.
+    struct PipeCanvas {
+      int width = 128, height = 64, left = 128;
+      // Match the highlight, ignoring coins and the stationary runner.
+      void pixel(int x, int, uint32_t color) {
+        if (color == 0x80FF30 && x >= 0 && x < left) left = x;
+      }
+    };
+    for (int sub = 0; sub < 5; sub++) {
+      PipeCanvas pipes;
+      MatrixArcade::marioRun(pipes,12*180+sub*45,wide);
+      assert(pipes.left == (reverse ? 40+sub : 84-sub));
+    }
+  }
   // Mario collects a coin on contact, retains that state after passing it, and
   // restores fresh coins for new pipes; direct time jumps behave like normal playback.
   struct CoinCanvas {
@@ -78,6 +162,12 @@ int main() {
   // At minimum spacing, fully visible aliens still have two empty columns.
   Canvas aliens; aliens.height=8;
   MatrixArcade::Controls controls{0,255,0,0,false,false,0x20FF20};
+  Canvas clearSky;
+  MatrixArcade::InvadersState clearState{};
+  auto withScenery = controls;
+  withScenery.scenery = true;
+  MatrixArcade::invaders(clearSky,0,withScenery,clearState);
+  for (auto pixel : clearSky.pixels[11]) assert(pixel != 0x102018);
   MatrixArcade::InvadersState spacingState{};
   MatrixArcade::invaders(aliens,36*200,controls,spacingState);
   for(int x:{7,8,16,17,25,26}) for(int y=0;y<7;y++) assert(aliens.pixels[y][x]==0);

@@ -84,17 +84,149 @@ the layout. They do not change the configured output or wire up extra panels.
 The standalone [GPIO test](../../wled00/src/sm16380/scan.h) worked at normal
 speed and flickered with extra delays. Under WLED, software refresh produced
 intermittent bright bands. The [DMA driver](../../wled00/src/sm16380/dma.h)
-uses the S3 LCD peripheral to clock the equivalent sequence at 8 MHz with
-binary A–E. For one panel, two internal RAM buffers hold 37,016 words each (148,064 bytes
+uses the S3 LCD peripheral at 8 MHz with binary A–E. For one panel,
+two internal RAM buffers hold 36,864 words each (147,456 bytes
 total, plus descriptors). Hardware repeats complete scans while WLED prepares
-new pixels. The nominal scan rate is about 216 Hz, independent of WLED's
+new pixels. The nominal single-panel page rate is about 217 Hz, independent of WLED's
 reported animation FPS. Check low-brightness solids, moving text and off/on
 with Wi-Fi active. Verify the four corners and the split at row 32.
 
-Compile [the host check](../sm16380_test_check.cpp) with a C++11 compiler or
+### Check the DMA frame boundary
+
+The first 24 clocks of the restart finish row 31. Address zero begins at
+clock 24 and the default four-clock GCLK start pulse begins at clock 52. Row 1 starts
+at clock 152. The restart replaces the end of the scan padding. On a logic
+analyzer, expect one rising GCLK edge every 128 DCLK cycles, even across
+VSYNC. Check 31 → 0 → 1 on A–E with 28 clocks from each address change to
+the rising edge. The standalone GPIO test uses a separate timing sequence.
+
+Use one untransformed segment spanning the matrix, with transitions off.
+Choose Matrix Test 2x1 or 2x2, select white at brightness 8/255 and enable
+Probe. With Sweep off, X and Y are zero-based coordinates clamped to the
+segment. Full row ignores X. Compare rows 0, 1, 30, 31, 32, 33, 62 and 63.
+On a second vertical tile repeat with 64 added to Y. Enable Sweep to step
+through rows or individual pixels. Check that only the selected region
+lights and the last row wraps to the first. Compare Solid red, green, blue
+and white at 8 and 16/255 with fixed camera exposure to check uniformity.
+
+Compile [the host check](../sm16380_test_check.cpp) with a C++14 compiler or
 newer and assertions enabled. It compares WLED's encoded red stripes with the
-diagnostic byte for byte and decodes every pixel at multiple brightness levels.
+diagnostic payload byte for byte and decodes every pixel at multiple brightness levels.
+It also checks two successive DMA pages for one, two and four panels.
 Physical orientation and flicker still require a panel.
+
+### Isolate the start of grayscale data
+
+With Solid white at 1/255, use the same camera position for each delay.
+Select a manual shutter speed and ISO if available. Run the following
+from the repository root with the controller's address.
+
+```powershell
+./tools/sm16380_test/Test-Delay.ps1 -Device wled.local
+```
+
+The script waits for confirmation at 0, 4, 8 and 10 channel slots, then
+restores zero on completion or Q. It leaves colors and brightness alone.
+If disconnected during the test, reboot the controller to reset the delay.
+For manual tests POST `{"smDelay":4}` to `/json/state`. Integer settings
+0 through 10 are accepted. GET the same endpoint for the applied value
+(-1 means no completed diagnostic page yet or a failed handoff).
+
+Each slot moves the RGB data and pixel latches by 64 DCLK cycles per
+panel after the register commands. The added gap comes from the trailing
+padding. On a two-panel chain one slot is 128 clocks. A–E, GCLK, register
+commands, row order and page length stay fixed. Compare the dim columns
+in each 16-column group on rows 0 and 32 with the rows immediately below.
+Record whether the ten-column dip shrinks, shifts, or stays put. A change
+would indicate sensitivity to transfer timing. An unchanged pattern would
+leave other timing and driver configuration effects open.
+
+### Recover a panel that missed startup
+
+The scanner cycles through all 30 registers even while the image is
+stationary. A panel powered after startup can miss the T2 and T5 passes.
+As a temporary workaround, the controller replays T2 at ten seconds
+of uptime, holds it for two seconds, then holds T5 for two seconds
+before returning to T6. Changes occur on DMA page boundaries. Effects
+keep running and the panel may visibly change color or brightness.
+Any explicit startup or delay test cancels the automatic sequence for
+the rest of that boot.
+
+For a late-power test, have the panel powered and ready before ten
+seconds. Inspect Matrix Test after fifteen seconds and again after
+thirty seconds. The sequence should run only once. If the panel missed
+the replay or the defect persists, select Matrix Test at 1/255 and run
+the following from the project root with T6 active.
+
+```powershell
+./tools/sm16380_test/Test-Startup.ps1 -Device wled.local -Recover
+```
+
+This requires active T6. The script holds T2 and T5 for two seconds each
+after the controller acknowledges each profile, then requests T6 again.
+The image remains live and brightness may change during the test. The
+controller cannot confirm what the panel received. Record which step,
+if any, restores the borders and digits. Compare with a controller reset
+while the panel is already powered.
+
+### Compare GCLK startup and row-zero address timing
+
+On boot the DMA worker keeps pixel data black for a full T2 register
+pass, a full T5 pass starting with register 0x16, and one T6 page. It
+then accepts the latest image. This follows the profile order of the
+interactive comparison without reproducing the time between prompts.
+The first completed T6 page enables the normal status report.
+
+For cold-start testing, power up the controller and panels together
+and check Matrix Test before running the script. Compare the tile
+outlines, numbers, RGBW bars and row 31/32 split with a controller-only
+reset and with the display after the comparison script. Record whether
+any mismatch persists after startup. Check World Map Sun as well.
+
+To compare T2, T5 and T6 at the same
+brightness, run the command below with the controller's address.
+Finishing this comparison leaves T6 active. Q restores T0 until reboot.
+Keep camera exposure and white balance locked when comparing colors.
+
+```powershell
+./tools/sm16380_test/Test-Startup.ps1 -Device wled.local -CompareCombined
+```
+
+Use Solid white at 1/255 with no animation, transitions or nightlight.
+Keep the camera still and lock shutter speed and ISO. From the project root,
+replace the hostname with the controller address.
+
+```powershell
+./tools/sm16380_test/Test-Startup.ps1 -Device wled.local
+```
+
+Take one photo per prompt in order. Each profile starts with zero data delay.
+The first GCLK rising edge stays at clock 52. The row-1 address starts at
+clock 152 and the subsequent +1 address sequence stays fixed.
+
+| Photo | GCLK high in DCLK cycles | Row zero starts at clock | Register 0x16 |
+|---|---:|---:|---|
+| T0 | 12 | 24 | 0x00 |
+| T1 | 8 | 24 | 0x00 |
+| T2 | 4 | 24 | 0x00 |
+| T3 | 12 | 8 | 0x00 |
+| T4 | 12 | 44 | 0x00 |
+| T5 (optional) | 12 | 24 | 0x30 |
+| T6 (boot default) | 4 | 24 | 0x30 |
+
+Add `-IncludeRegister` to append T5. This substitutes the one differing
+word in the [RP2040 SM16380SH table](https://github.com/board707/DMD_STM32/blob/dev-V2/DMD_SPWM_Driver_RP.h#L705-L709).
+The function of these bits has not been confirmed. Stop with Q if an image
+shifts, flickers or becomes unexpectedly bright. The original T0–T4
+sequence with or without T5 restores T0 when finished. Reboot returns to T6.
+
+POST `{"smTest":0}` through `{"smTest":6}` to `/json/state` for manual
+selection. The response from GET reports the last completed DMA setting,
+not a measurement of panel output. A positive delay and a startup profile
+are mutually exclusive. The inactive control reports -1. Both read zero
+at baseline. Compare columns 0–9 and 10–15 in each repeating group on
+rows 0 and 32 against the row below. Confirm row placement separately
+using Matrix Test Probe, especially rows 31, 32 and 63.
 
 ### Hardware validation
 

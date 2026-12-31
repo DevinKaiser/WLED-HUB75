@@ -1621,6 +1621,50 @@ function readState(s,command=false)
 	return true;
 }
 
+// Keep both gaze coordinates in one segment update, including keyboard moves.
+function aimEyes(x,y) {
+	const clamp = value => Math.min(255,Math.max(0,Math.round(value)));
+	const c1 = clamp(x), c2 = clamp(y);
+	showGaze(c1,c2);
+	gId('eyeAwake').setAttribute('aria-pressed','true');
+	requestJson({seg:{c1,c2,o1:true}});
+}
+
+// Reflect preset and device changes without sending another request.
+function showGaze(x,y) {
+	const pad = gId('eyePad');
+	pad.dataset.x = x;
+	pad.dataset.y = y;
+	pad.style.setProperty('--x', x/255*100+'%');
+	pad.style.setProperty('--y', y/255*100+'%');
+}
+
+// Capture drags beyond the pad and limit live updates on slower controllers.
+function updateEyeControls() {
+	const pad = gId('eyePad');
+	if (pad.hasPointerCapture(Number(pad.dataset.pointer || 0))) return;
+	const seconds = Number(gId('sliderSpeed').value);
+	gId('eyeSeconds').value = seconds >= 1 && seconds <= 10 ? seconds : 5;
+	gId('eyeAwake').setAttribute('aria-pressed',String(gId('checkO1').checked));
+	showGaze(Number(gId('sliderC1').value),Number(gId('sliderC2').value));
+	pad.onpointerdown = pad.onpointermove = pad.onpointerup = event => {
+		if (event.type == 'pointerdown') {
+			pad.dataset.pointer = event.pointerId;
+			pad.setPointerCapture(event.pointerId);
+		} else if (!pad.hasPointerCapture(event.pointerId)) return;
+		if (event.type == 'pointermove' && event.timeStamp - Number(pad.dataset.last) < 90) return;
+		pad.dataset.last = event.timeStamp;
+		const bounds = pad.getBoundingClientRect();
+		aimEyes((event.clientX-bounds.left)*255/bounds.width,(event.clientY-bounds.top)*255/bounds.height);
+	};
+	pad.onkeydown = event => {
+		const move = {ArrowLeft:[-16,0],ArrowRight:[16,0],ArrowUp:[0,-16],ArrowDown:[0,16]}[event.key];
+		if (!move) return;
+		event.preventDefault();
+		aimEyes(Number(pad.dataset.x)+move[0],Number(pad.dataset.y)+move[1]);
+	};
+}
+
 // control HTML elements for Slider and Color Control (original ported form WLED-SR)
 // Technical notes
 // ===============
@@ -1651,6 +1695,14 @@ function setEffectParameters(idx)
 	var slOnOff = (effectPars.length==0 || effectPars[0]=='')?[]:effectPars[0].split(",");
 	var coOnOff = (effectPars.length<2  || effectPars[1]=='')?[]:effectPars[1].split(",");
 	var paOnOff = (effectPars.length<3  || effectPars[2]=='')?[]:effectPars[2].split(",");
+	// Usermod effect numbers are assigned at boot. Match the control metadata.
+	const eyes = slOnOff[0] == 'Sleep (seconds)' && slOnOff[2] == 'Gaze X' && slOnOff[3] == 'Gaze Y';
+	gId('eyeControls').classList.toggle('hide',!eyes);
+	gId('fxopt').classList.toggle('hide',eyes);
+	if (eyes) {
+		updateEyeControls();
+		slOnOff = [];
+	}
 
 	// set html slider items on/off
 	d.querySelectorAll("#sliders .sliderwrap").forEach((slider, i)=>{

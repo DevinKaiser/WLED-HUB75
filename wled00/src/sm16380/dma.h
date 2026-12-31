@@ -16,14 +16,14 @@ struct Page {
   Layout layout;
   dma_descriptor_t* links = nullptr;
   bool stale = true;
+  unsigned previousDelay = 0;
 
   // One panel keeps its tested internal buffers. Larger chains require octal
   // PSRAM for payloads, but all descriptors must remain in internal memory.
   bool init(Layout geometry) {
     layout = geometry;
     const bool external = layout.panels > 1;
-    words = PREFIX + layout.stream();
-    if (external) words = (words + 31U) & ~31U;
+    words = layout.stream();
     count = (words + CHUNK - 1) / CHUNK;
     constexpr unsigned CAPS = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
     links = static_cast<dma_descriptor_t*>(heap_caps_calloc(count, sizeof(dma_descriptor_t), CAPS));
@@ -43,18 +43,22 @@ struct Page {
   }
 
   // Only rewrite the register packet when the displayed pixels are unchanged.
-  void fill(const uint8_t* frame) {
-    const unsigned end = stale ? words : PREFIX + layout.configClocks();
+  void fill(const uint8_t* frame, int test = Baseline) {
+    const Startup startup(test);
+    const unsigned delayClocks = test < 0 ? unsigned(-test) * layout.clocks() : 0;
+    const unsigned configEnd = layout.configClocks();
+    // Each page needs one full rewrite even when the image is stationary.
+    const unsigned end = (stale || previousDelay != delayClocks) ? words : PREFIX + configEnd;
     for (unsigned base = 0; base < end; base += CHUNK) {
       auto* dst = static_cast<uint16_t*>(links[base / CHUNK].buffer);
       const unsigned limit = std::min(base + CHUNK, end);
-      // Pad the last external block with quiet clocks before the next VSYNC.
-      for (unsigned i = base; i < limit; i++) *dst++ = i < PREFIX + layout.stream() ? sample(frame, i) : 0;
+      for (unsigned i = base; i < limit; i++) *dst++ = sample(frame, i, configEnd, delayClocks, startup);
       if (layout.panels > 1) {
         const auto& link = links[base / CHUNK];
         Cache_WriteBack_Addr(reinterpret_cast<uint32_t>(link.buffer), link.dw0.length);
       }
     }
+    previousDelay = delayClocks;
     stale = false;
   }
 
@@ -88,7 +92,7 @@ struct Output {
   // Send a complete black frame before allowing the worker to publish colors.
   bool begin(const uint8_t* frame, Layout layout) {
     if (!pages[0].init(layout) || !pages[1].init(layout)) return false;
-    pages[0].fill(frame);
+    pages[0].fill(frame, BootSequence{}.profile());
     gdma_channel_alloc_config_t config = {};
     config.direction = GDMA_CHANNEL_DIRECTION_TX;
     if (gdma_new_channel(&config, &channel) != ESP_OK) return false;
@@ -132,9 +136,9 @@ struct Output {
   }
 
   // Link the running ring to the prepared ring with one aligned pointer store.
-  bool publish(const uint8_t* frame) {
+  bool publish(const uint8_t* frame, int test = Baseline) {
     Page& next = pages[active ^ 1];
-    next.fill(frame);
+    next.fill(frame, test);
     next.tail().next = next.links;
     __atomic_store_n(&pages[active].tail().next, next.links, __ATOMIC_RELEASE);
     active ^= 1;

@@ -57,8 +57,163 @@ static unsigned decode(const uint8_t* frame, unsigned x, unsigned y, unsigned co
   return word;
 }
 
+// Follow two consecutive DMA pages, including the wrap from row 31 to 0.
+static void checkBoundary(unsigned panels) {
+  using namespace Sm16380;
+  const Layout layout(panels);
+  const unsigned words = layout.stream();
+  assert(words % 4096 == 0);
+  std::vector<uint8_t> frame(words);
+  pattern(frame.data(), RGB, layout);
+  configure(frame.data(), 0, layout);
+  unsigned pulses[32] = {};
+  for (unsigned clock = 0; clock < 2 * words; ++clock) {
+    const unsigned pos = clock % words;
+    const unsigned word = sample(frame.data(), pos);
+    const unsigned phase = (clock + 104) % 128;
+    const unsigned row = ((clock + 4096 - 24) / 128) % 32;
+    assert((word >> 8) == row);
+    assert(bool(word & GCLK) == (phase >= 28 && phase < (pos < 152 ? 40 : 32)));
+    if (phase == 28) pulses[row]++;
+    if (pos >= 152) assert((word & 255) == frame[pos - 152]);
+  }
+  for (unsigned count : pulses) assert(count == 2 * words / 4096);
+  for (unsigned i = words - 152; i < words; ++i) assert(!(frame[i] & (RGB | LAT)));
+}
+
+// Compare each delayed page with the original payload and unchanged scan signals.
+static void checkDelay(unsigned panels) {
+  using namespace Sm16380;
+  const Layout layout(panels);
+  const unsigned payload = PREFIX + layout.configClocks();
+  const unsigned length = DATA_CLOCKS * panels;
+  std::vector<uint8_t> frame(layout.stream());
+  pattern(frame.data(), 0, layout);
+  configure(frame.data(), 7, layout);
+  for (unsigned i = 0; i < length; i++) frame[layout.configClocks() + i] |= (i * 17 + i / 13) & RGB;
+  for (unsigned slots = 0; slots <= MAX_DELAY_SLOTS; slots++) {
+    const unsigned delayClocks = slots * 64 * panels;
+    const unsigned start = payload + delayClocks;
+    assert(start + length <= layout.stream());
+    for (unsigned clock = 0; clock < layout.stream(); clock++) {
+      const unsigned original = sample(frame.data(), clock);
+      const unsigned actual = sample(frame.data(), clock, layout.configClocks(), delayClocks);
+      assert((original & ~(RGB | LAT)) == (actual & ~(RGB | LAT)));
+      if (clock < payload || !slots) assert(original == actual);
+      else if (clock < start || clock >= start + length) assert(!(actual & (RGB | LAT)));
+      else assert((actual & (RGB | LAT)) == (sample(frame.data(), clock - delayClocks) & (RGB | LAT)));
+    }
+  }
+}
+
+// Decode each startup variant independently and compare every subsequent clock.
+static void checkStartup(unsigned panels) {
+  using namespace Sm16380;
+  const Layout layout(panels);
+  std::vector<uint8_t> frame(layout.stream());
+  pattern(frame.data(), RGB, layout);
+  static_assert(DEFAULT_PROFILE == 6, "Boot into combined T2/T5 profile");
+  const unsigned addressAt[] = {24,24,24,8,44,24,24};
+  const unsigned pulseEnd[] = {64,60,56,64,64,64,56};
+  for (int test = 0; test <= 6; test++) {
+    const Startup profile(test);
+    for (unsigned reg = 0; reg < REGISTER_COUNT; reg++) {
+      configure(frame.data(), reg, layout, profile.reference);
+      const unsigned expected = (test == 5 || test == 6) && reg == 20 ? 0x1630 : CONFIG[reg];
+      for (unsigned i = 0; i < layout.clocks(); i++) {
+        const unsigned data = frame[2 * layout.clocks() + i] & RGB;
+        assert(data == ((expected & (0x8000U >> (i % 16))) ? RGB : 0));
+      }
+    }
+    for (unsigned i = 0; i < layout.stream(); i++) {
+      const unsigned actual = sample(frame.data(), i, layout.configClocks(), 0, Startup(test));
+      const unsigned original = sample(frame.data(), i);
+      if (i >= 152) assert(actual == original);
+      else {
+        assert((actual >> 8) == (i < addressAt[test] ? 31 : 0));
+        assert(bool(actual & GCLK) == (i >= 52 && i < pulseEnd[test]));
+        assert((actual & (LAT | RGB)) == (original & (LAT | RGB)));
+      }
+    }
+  }
+}
+
+// Decode the black boot sequence independently of the profile selection logic.
+static void checkBoot(unsigned panels) {
+  using namespace Sm16380;
+  const Layout layout(panels);
+  std::vector<uint8_t> frame(layout.stream());
+  pattern(frame.data(), 0, layout);
+  BootSequence boot;
+  for (unsigned page = 0; page < 61; page++, boot.page++) {
+    assert(!boot.ready());
+    const unsigned reg = page < 30 ? page : (page + 20) % 30;
+    assert(boot.reg() == reg);
+    assert(boot.profile() == (page < 30 ? 2 : page < 60 ? 5 : 6));
+    const Startup profile(boot.profile());
+    configure(frame.data(), boot.reg(), layout, profile.reference);
+    const unsigned expected = reg == 20 && page >= 30 ? 0x1630 : CONFIG[reg];
+    for (unsigned i = 0; i < layout.stream(); i++) {
+      const unsigned word = sample(frame.data(), i, layout.configClocks(), 0, profile);
+      if (i < 152) {
+        const unsigned end = page >= 30 && page < 60 ? 64 : 56;
+        assert(bool(word & GCLK) == (i >= 52 && i < end));
+        assert((word >> 8) == (i < 24 ? 31 : 0));
+        continue;
+      }
+      const unsigned offset = i - 152;
+      assert((word >> 8) == (offset / 128 + 1) % 32);
+      if (offset / layout.clocks() == 2)
+        assert((word & RGB) == ((expected & (0x8000U >> (offset % 16))) ? RGB : 0));
+      if (offset >= layout.configClocks()) assert(!(word & RGB));
+    }
+  }
+  assert(boot.ready());
+}
+
+// Simulate controller uptime independently of DMA page rate and animation FPS.
+static void checkRecovery() {
+  using namespace Sm16380;
+  PanelRecovery recovery;
+  for (uint32_t now = 0; now <= 30000; now++) {
+    const int expected = now < 10000 ? 6 : now < 12000 ? 2 : now < 14000 ? 5 : 6;
+    assert(recovery.selectProfile(now, AUTO_RECOVERY) == expected);
+  }
+  assert(recovery.selectProfile(UINT32_MAX, AUTO_RECOVERY) == 6);
+  assert(recovery.selectProfile(10000, AUTO_RECOVERY) == 6);
+
+  // The first available DMA boundary may be late. Preserve both full holds.
+  PanelRecovery late;
+  assert(late.selectProfile(10017, AUTO_RECOVERY) == 2);
+  assert(late.selectProfile(12016, AUTO_RECOVERY) == 2);
+  assert(late.selectProfile(12023, AUTO_RECOVERY) == 5);
+  assert(late.selectProfile(14022, AUTO_RECOVERY) == 5);
+  assert(late.selectProfile(14025, AUTO_RECOVERY) == 6);
+
+  // Manual diagnostics take priority before or during the automatic replay.
+  for (int manual = -10; manual <= 6; manual++) {
+    for (uint32_t at : {9000U, 11000U, 13000U}) {
+      PanelRecovery interrupted;
+      if (at >= 10000) interrupted.selectProfile(10000, AUTO_RECOVERY);
+      if (at >= 12000) interrupted.selectProfile(12000, AUTO_RECOVERY);
+      assert(interrupted.selectProfile(at, manual) == manual);
+      assert(interrupted.selectProfile(at + 2000, AUTO_RECOVERY) == 6);
+    }
+  }
+}
+
+// Check the command prefix, all serialized pixels and scan transitions.
 int main() {
   using namespace Sm16380;
+  checkRecovery();
+  puts("Verified one-shot recovery at 10 seconds, manual override and timer rollover.");
+  for (unsigned count : {1U, 2U, 4U}) {
+    checkBoundary(count);
+    checkDelay(count);
+    checkStartup(count);
+    checkBoot(count);
+  }
+  puts("Verified T2/T5/T6 boot, 7 startup profiles and 11 delays on one, two and four panels.");
   uint8_t frame[STREAM] = {};
   const uint8_t masks[] = {0, 9, 18, 36, 1, 8};
   static_assert(STREAM == 36864 && REGISTER_COUNT == 30, "Unexpected panel geometry");
@@ -66,11 +221,11 @@ int main() {
     pattern(frame, mask);
     for (unsigned reg = 0; reg < REGISTER_COUNT; reg++) {
       configure(frame, reg);
-      // Reconstruct the GPIO diagnostic's refresh() in DCLK order.
+      // Reconstruct the DMA restart commands independently of the address bus.
       unsigned clock = 0;
       auto pulses = [&](unsigned value, unsigned count) {
         while (count--) {
-          assert(sample(frame, clock) == value);
+          assert((sample(frame, clock) & 255) == value);
           clock++;
         }
       };
@@ -82,8 +237,7 @@ int main() {
       pulses(0, 8);
       pulses(GCLK, 12);
       pulses(0, 88);
-      for (unsigned i = 0; i < STREAM; i++) pulses(frame[i] | (((i / 128) % 32) << 8), 1);
-      assert(clock == WORDS);
+      assert(clock == PREFIX);
       assert(unsigned(CONFIG[reg] >> 8) == reg + 2);
       const unsigned words[] = {0xaa, 0x1aa, CONFIG[reg], 0x55, 0x155};
       unsigned strobes = 0, lit = 0;

@@ -18,8 +18,73 @@ template<class Canvas> void sprite(Canvas& c, const uint8_t* rows, int x, int y,
     if (rows[row] & (64 >> col)) c.pixel(x + (flip ? 6-col : col), y + row, color);
 }
 
+// Share the original sprites between the small parade and the wide maze.
+template<class Canvas> void chaseSprite(Canvas& c, int actor, int x, int y, int faceX, int faceY,
+                                       uint32_t tick, bool frightened, uint8_t detail) {
+  if (!actor) {
+    const int mouth = tick % 6 < 3 ? 1 + detail * 2 / 255 : 0;
+    for (int dy = -3; dy <= 3; dy++) for (int dx = -3; dx <= 3; dx++) {
+      if (dx*dx + dy*dy > 11) continue;
+      if (mouth && dx >= 0 && dy <= dx*mouth/2 && dy >= -dx*mouth/2) continue;
+      c.pixel(x+3+dx*faceX-dy*faceY, y+3+dx*faceY+dy*faceX, 0xFFFF00);
+    }
+    return;
+  }
+  static const uint8_t ghost[7] = {28,62,127,127,127,127,85};
+  static const uint32_t colors[4] = {0xFF2020,0xFF80C0,0x00D0FF,0xFF8000};
+  sprite(c, ghost, x, y, frightened ? 0x2020FF : colors[actor-1]);
+  for (int eye : {1,4}) {
+    c.pixel(x+eye, y+2, 0xFFFFFF); c.pixel(x+eye+1, y+2, 0xFFFFFF);
+    c.pixel(x+eye+(faceX < 0 ? 0 : 1), y+3, frightened ? 0xFFFFFF : 0x102060);
+  }
+  if (tick % 2) { c.pixel(x, y+6, 0); c.pixel(x+6, y+6, 0); }
+}
+
+// One continuous route through an 8 by 4 grid defines both the corridors and turns.
+template<class Canvas> void mazeChase(Canvas& c, uint32_t now, const Controls& o) {
+  static constexpr uint8_t route[32] = {
+    0,1,9,10,2,3,11,12,4,5,6,7,15,14,13,21,
+    22,23,31,30,29,28,20,19,27,26,18,17,25,24,16,8
+  };
+  const uint32_t travel = now / (55 - o.speed * 43 / 255);
+  const int lead = travel % 512;
+  const bool frightened = (travel / 512) % 2;
+  // Turn everyone around on the same path. The former pursuers now flee ahead.
+  const int direction = o.reverse != frightened ? -1 : 1;
+  if (o.scenery) {
+    for (int x = 0; x < 128; x++) {
+      c.pixel(x,0,o.accent); c.pixel(x,63,o.accent);
+    }
+    for (int y = 0; y < 64; y++) {
+      c.pixel(0,y,o.accent); c.pixel(127,y,o.accent);
+    }
+    for (int i = 0; i < 32; i++) {
+      const int cell = route[i], prev = route[(i+31)%32], next = route[(i+1)%32];
+      const int x = cell%8*16, y = cell/8*16;
+      for (int j = 0; j < 16; j++) {
+        if (cell%8 < 7 && prev != cell+1 && next != cell+1) c.pixel(x+16,y+j,o.accent);
+        if (cell < 24 && prev != cell+8 && next != cell+8) c.pixel(x+j,y+16,o.accent);
+      }
+    }
+  }
+  const int count = 1 + o.density*3/255;
+  const int gap = 14 + o.spacing*16/255;
+  // Negative actor indices mark pellets still ahead of the leader.
+  for (int actor = o.scenery ? -64 : 0; actor <= count; actor++) {
+    const int distance = actor < 0 ? (-actor-1)*8 : (lead + 512 + (frightened ? actor : -actor)*gap) % 512;
+    if (actor < 0 && distance <= lead+3) continue;
+    const int index = (32 + direction*(distance/16)) % 32;
+    const int cell = route[index], next = route[(index+32+direction)%32];
+    const int dx = next%8 - cell%8, dy = next/8 - cell/8;
+    const int x = cell%8*16+8+dx*(distance%16), y = cell/8*16+8+dy*(distance%16);
+    if (actor < 0) c.pixel(x,y,0xFFCB78);
+    else chaseSprite(c,actor,x-3,y-3,dx,dy,travel/2,frightened,o.detail);
+  }
+}
+
 // Alternate pursuit and frightened-ghost scenes at whole parade boundaries.
 template<class Canvas> void pacman(Canvas& c, uint32_t now, const Controls& o) {
+  if (c.width == 128 && c.height == 64) return mazeChase(c, now, o);
   const int count = 1 + o.density * 3 / 255;
   const int gap = 8 + o.spacing * 8 / 255;
   const int span = c.width + (count+1)*gap + 7;
@@ -39,29 +104,35 @@ template<class Canvas> void pacman(Canvas& c, uint32_t now, const Controls& o) {
       if (left ? x < pacX : x > pacX+6) c.pixel(x, y+3, 0x504020);
   }
 
-  for (int row = 0; row < 7; row++) for (int col = 0; col < 7; col++) {
-    const int dx = col-3, dy = row-3;
-    if (dx*dx + dy*dy > 11) continue;
-    const int mouth = (tick % 6 < 3) ? 1 + o.detail * 2 / 255 : 0;
-    if (mouth && dx >= 0 && dy <= dx*mouth/2 && dy >= -dx*mouth/2) continue;
-    c.pixel(pacX + (left ? 6-col : col), y+row, 0xFFFF00);
-  }
-  static const uint8_t ghost[7] = {28,62,127,127,127,127,85};
-  static const uint32_t colors[4] = {0xFF2020,0xFF80C0,0x00D0FF,0xFF8000};
+  chaseSprite(c,0,pacX,y,left ? -1 : 1,0,tick,frightened,o.detail);
   for (int i = 0; i < count; i++) {
     const int x = position(frightened ? i*gap : (i+1)*gap);
-    sprite(c, ghost, x, y, frightened ? 0x2020FF : colors[i]);
-    for (int eye : {1,4}) {
-      c.pixel(x+eye, y+2, 0xFFFFFF); c.pixel(x+eye+1, y+2, 0xFFFFFF);
-      c.pixel(x+eye+(left ? 0 : 1), y+3, frightened ? 0xFFFFFF : 0x102060);
-    }
-    if (tick % 2) { c.pixel(x, y+6, 0); c.pixel(x+6, y+6, 0); }
+    chaseSprite(c,i+1,x,y,left ? -1 : 1,0,tick,frightened,o.detail);
   }
 }
 
+// Offset a layer by physical pixels while preserving the sprite's logical grid.
+template<class Canvas> struct ScrollLayer {
+  Canvas& canvas;
+  int scale, offsetX, offsetY;
+  const int width, height;
+  // Keep sprite selection based on logical height even when drawing physical pixels.
+  ScrollLayer(Canvas& target, int factor, int x, int y)
+    : canvas(target), scale(factor), offsetX(x), offsetY(y), width(target.width / factor), height(target.height / factor) {}
+  // The target canvas clips partially visible blocks at both edges.
+  void pixel(int x, int y, uint32_t color) {
+    for (int row = 0; row < scale; row++) for (int col = 0; col < scale; col++)
+      canvas.pixel(x * scale + col + offsetX, y * scale + row + offsetY, color);
+  }
+};
+
 // Gorilla throws barrels across an upper girder, then down to a jumping runner.
-template<class Canvas> void kong(Canvas& c, uint32_t now, const Controls& o) {
-  const uint32_t tick = now / (210 - o.speed * 185 / 255);
+template<class Canvas> void kong(Canvas& target, uint32_t now, const Controls& o) {
+  const int scale = target.width == 128 && target.height == 64 ? 4 : 1;
+  ScrollLayer<Canvas> c{target, scale, 0, 0};
+  const int interval = 210 - o.speed * 185 / 255;
+  const uint32_t tick = now / interval;
+  const int fraction = (now % interval) * scale / interval;
   const bool tall = c.height >= 16;
   const int floor = c.height-1;
   if (o.scenery) {
@@ -78,12 +149,13 @@ template<class Canvas> void kong(Canvas& c, uint32_t now, const Controls& o) {
   static const uint8_t runner[7] = {28,14,12,62,28,20,34};
   if (tall) {
     // Rock sideways and alternate a raised fist, keeping the feet above the girder.
-    const int sway = (tick/4)%4;
-    const int kongX = sway == 1 ? 1 : sway == 2 ? 2 : 0;
-    sprite(c, gorilla, kongX, 0, 0xA04008);
-    c.pixel(kongX+2,2,0xFFD080); c.pixel(kongX+4,2,0xFFD080);
-    const int fistX = kongX + ((tick/4)%2 ? 0 : 6);
+    const int sway = ((tick%16)*scale + fraction)/4;
+    c.offsetX = sway <= 2*scale ? sway : 4*scale-sway;
+    sprite(c, gorilla, 0, 0, 0xA04008);
+    c.pixel(2,2,0xFFD080); c.pixel(4,2,0xFFD080);
+    const int fistX = (tick/4)%2 ? 0 : 6;
     c.pixel(fistX,0,0xA04008); c.pixel(fistX,1,0xA04008);
+    c.offsetX = 0;
   }
   const int period = c.width * (tall ? 2 : 1);
   const int count = 1 + o.density*3/255;
@@ -92,15 +164,25 @@ template<class Canvas> void kong(Canvas& c, uint32_t now, const Controls& o) {
   // Raise the runner as a lower-track barrel approaches, with a tunable clearance.
   for (int i = 0; i < count; i++) {
     const int p = (tick + i*period/count) % period;
-    const int x = tall && p < c.width ? p : c.width-1-(p%c.width);
-    const int y = tall && p < c.width ? 4 : floor-3;
-    const int dx = x-runnerX-3;
-    if (y == floor-3 && dx >= -4 && dx <= 4) jump = 1 + o.detail*(tall ? 3 : 1)/255;
+    const bool upper = tall && p < c.width;
+    const int x = upper ? p : c.width-1-(p%c.width);
+    const int y = upper ? 4 : floor-3;
+    c.offsetX = upper ? fraction : -fraction;
+    // Ease into the jump before the barrel reaches the runner and land after it passes.
+    const int dx = (x-runnerX-3)*scale + c.offsetX;
+    const int distance = dx < 0 ? -dx : dx;
+    if (!upper && distance <= 7*scale) {
+      const int peak = 1 + o.detail*(tall ? 3 : 1)/255;
+      const int lift = distance <= 4*scale ? peak*scale : peak*(7*scale-distance)/3;
+      if (lift > jump) jump = lift;
+    }
     for (int row = 0; row < 3; row++) for (int col = 0; col < 3; col++)
       c.pixel(x+col, y+row, (row+col+tick)%3 ? 0xD06010 : 0x603000);
   }
-  sprite(c, runner, runnerX, floor-7-jump, 0xFF3020, o.reverse);
-  c.pixel(runnerX+3, floor-5-jump, 0xFFD080);
+  c.offsetX = 0;
+  c.offsetY = -jump;
+  sprite(c, runner, runnerX, floor-7, 0xFF3020, o.reverse);
+  c.pixel(runnerX+3, floor-5, 0xFFD080);
 }
 
 // Per-segment simulation state: bullets keep their launch column and hit aliens stay dead.
@@ -114,9 +196,13 @@ struct InvadersState {
 
 // Advance a bounded number of fixed simulation steps. Swept bullet collision prevents
 // fast shots skipping thin sprite rows; wave boundaries restore the formation.
-template<class Canvas> void invaders(Canvas& c, uint32_t now, const Controls& o, InvadersState& state) {
+template<class Canvas> void invaders(Canvas& target, uint32_t now, const Controls& o, InvadersState& state) {
   static const uint8_t alien[7] = {34,20,62,107,127,85,34};
-  const uint32_t tick = now / (200-o.speed*175/255);
+  const int scale = target.width == 128 && target.height == 64 ? 4 : 1;
+  ScrollLayer<Canvas> c{target, scale, 0, 0};
+  const int interval = 200-o.speed*175/255;
+  const uint32_t tick = now / interval;
+  const int fraction = (now % interval) * scale / interval;
   const int count = 1+o.density*3/255;
   const int gap = 9+o.spacing*5/255;
   const int travel = c.width + count*gap;
@@ -169,10 +255,13 @@ template<class Canvas> void invaders(Canvas& c, uint32_t now, const Controls& o,
     }
   }
   const int base = baseAt(tick);
+  // Interpolate only the rendering. Impacts stay anchored to their simulation positions.
   for (int i=0; i<count; i++) {
     if (state.alive & (1U<<i)) {
+      c.offsetX = o.reverse ? -fraction : fraction;
       sprite(c,alien,base+i*gap,0,o.accent,(tick/3)%2);
       if ((tick/3)%2) { c.pixel(base+i*gap,6,o.accent); c.pixel(base+i*gap+6,6,o.accent); }
+      c.offsetX = 0;
     } else if (state.explosions[i]) {
       // Expand a white/yellow impact into orange sparks; never redraw the killed sprite.
       const int radius = 1+(6-state.explosions[i])/2;
@@ -186,10 +275,14 @@ template<class Canvas> void invaders(Canvas& c, uint32_t now, const Controls& o,
   }
   if (c.height >= 12) {
     const int shipX = shipAt(tick);
+    c.offsetX = (shipAt(tick+1)-shipX)*fraction;
     for (int col=-2;col<=2;col++) c.pixel(shipX+col,c.height-1,0x40C0FF);
     c.pixel(shipX,c.height-2,0x40C0FF);
-    if (state.bullet) c.pixel(state.bulletX,state.bulletY,0xFFFFFF);
-    if (o.scenery) for (int col=1;col<c.width;col+=7) c.pixel(col,c.height-5,0x102018);
+    if (state.bullet) {
+      c.offsetX = 0;
+      c.offsetY = scale == 1 ? 0 : -int((now % interval)*scale*(1+o.detail/64)/interval);
+      c.pixel(state.bulletX,state.bulletY,0xFFFFFF);
+    }
   }
 }
 
@@ -219,14 +312,19 @@ inline int marioPipeHeight(uint32_t pipeId, int maximum, uint8_t variation) {
 // A scrolling pipe course with collectible coins. Collision history is reconstructed
 // over a bounded contact window, so skipped frames never resurrect a collected coin.
 template<class Canvas> void marioRun(Canvas& c, uint32_t now, const Controls& o, uint8_t variation = 0) {
-  const uint32_t tick = now / (180-o.speed*155/255);
-  const bool tall = c.height >= 16;
-  const int floor = c.height-1, size = tall ? 7 : 5;
+  const int scale = c.width == 128 && c.height == 64 ? 4 : 1;
+  const int width = c.width / scale;
+  const int period = 180-o.speed*155/255;
+  const uint32_t tick = now / period;
+  const int fraction = (now % period) * scale / period;
+  ScrollLayer<Canvas> world{c, scale, o.reverse ? fraction : -fraction, 0};
+  const bool tall = c.height / scale >= 16;
+  const int floor = c.height / scale - 1, size = tall ? 7 : 5;
   const int gap = 18 + o.spacing*22/255;
-  const int pipeX = c.width-int(tick%gap);
+  const int pipeX = width-int(tick%gap);
   const int heroX = 5;
   const int maximumHeight = tall ? 3+o.density*3/255 : 2;
-  const auto px = [&](int x) { return o.reverse ? c.width-1-x : x; };
+  const auto px = [&](int x) { return o.reverse ? width-1-x : x; };
   const auto jumpAt = [&](int pipePosition) {
     const int distance = pipePosition-heroX;
     if (distance <= -6 || distance >= 10) return 0;
@@ -234,15 +332,17 @@ template<class Canvas> void marioRun(Canvas& c, uint32_t now, const Controls& o,
     const int peak = tall ? 4+o.detail*3/255 : 2;
     return phase < 4 ? peak*phase/4 : phase > 12 ? peak*(16-phase)/4 : peak;
   };
-  if (o.scenery) for (int x=0; x<c.width; x++) c.pixel(x,floor,o.accent);
-  int jump = 0;
+  if (o.scenery) for (int x=0; x<=width; x++) world.pixel(px(x),floor,o.accent);
+  int jump = 0, nextJump = 0;
   uint32_t pipeId = tick/gap;
   for (int x=pipeX; x > -gap; x-=gap, --pipeId) {
     const int candidateJump = jumpAt(x);
     if (candidateJump > jump) jump = candidateJump;
+    const int following = jumpAt(x-1);
+    if (following > nextJump) nextJump = following;
     const int pipeHeight = marioPipeHeight(pipeId,maximumHeight,variation);
     for (int row=0; row<pipeHeight; row++) for (int col=0; col<5; col++)
-      if (row==0 || (col>0 && col<4)) c.pixel(px(x+col),floor-pipeHeight+row,col==1 ? 0x80FF30 : 0x009020);
+      if (row==0 || (col>0 && col<4)) world.pixel(px(x+col),floor-pipeHeight+row,col==1 ? 0x80FF30 : 0x009020);
     bool collected = false;
     // The coin's fixed two-column hitbox overlaps Mario between these pipe positions.
     // Check all already-traversed positions, including when rendering skipped the impact.
@@ -252,26 +352,34 @@ template<class Canvas> void marioRun(Canvas& c, uint32_t now, const Controls& o,
       if (heroTop <= 4 && heroTop+size-1 >= 2) { collected = true; break; }
     }
     if (tall && !collected) for (int row=0;row<3;row++) {
-      c.pixel(px(x+2),2+row,0xFFD020);
-      if (tick%4<2) c.pixel(px(x+3),2+row,0xFFA000);
+      world.pixel(px(x+2),2+row,0xFFD020);
+      if (tick%4<2) world.pixel(px(x+3),2+row,0xFFA000);
     }
   }
-  marioSprite(c,o.reverse ? c.width-heroX-size : heroX,floor-size-jump,o.reverse,tick%4<2);
+  ScrollLayer<Canvas> hero{c, scale, 0, (jump-nextJump)*fraction};
+  marioSprite(hero,o.reverse ? width-heroX-size : heroX,floor-size-jump,o.reverse,tick%4<2);
 }
 
 // Repeated block bump, coin reveal and mushroom reward on tall panels. Compact
 // panels show the reward parade beside Mario because there is no overhead room.
-template<class Canvas> void marioBonus(Canvas& c, uint32_t now, const Controls& o) {
-  const uint32_t tick = now / (180-o.speed*155/255);
-  const bool tall = c.height >= 16;
+template<class Canvas> void marioBonus(Canvas& target, uint32_t now, const Controls& o) {
+  const int scale = target.width == 128 && target.height == 64 ? 4 : 1;
+  ScrollLayer<Canvas> c{target, scale, 0, 0};
+  const int period = 180-o.speed*155/255;
+  const uint32_t tick = now / period;
+  const int width = target.width / scale, height = target.height / scale;
+  const bool tall = height >= 16;
   const int cycle = 28+o.spacing*40/255;
   const int phase = tick%cycle;
-  const int floor = c.height-1, size = tall ? 7 : 5;
+  const int floor = height-1, size = tall ? 7 : 5;
   const int heroX = 6;
-  if (o.scenery) for (int x=0;x<c.width;x++) c.pixel(x,floor,o.accent);
+  if (o.scenery) for (int x=0;x<width;x++) c.pixel(x,floor,o.accent);
   const int peak = tall ? 2+o.detail*2/255 : 2;
-  const int jump = phase<4 ? phase*peak/4 : phase<8 ? (8-phase)*peak/4 : 0;
-  marioSprite(c,heroX,floor-size-jump,o.reverse,tick%4<2);
+  const int progress = phase * period + (scale > 1 ? int(now % period) : 0);
+  const int rise = phase < 4 ? progress : phase < 8 ? 8*period-progress : 0;
+  c.offsetY = -(rise * peak * scale / (4*period));
+  marioSprite(c,heroX,floor-size,o.reverse,tick%4<2);
+  c.offsetY = 0;
   if (tall) {
     const int y = phase==4 ? 2 : 3;
     for (int row=0;row<5;row++) for (int col=0;col<5;col++)
@@ -282,8 +390,9 @@ template<class Canvas> void marioBonus(Canvas& c, uint32_t now, const Controls& 
   }
   static const uint8_t mushroom[7] = {28,62,127,127,62,28,28};
   static const uint8_t star[7] = {8,8,127,62,28,54,34};
-  const int rewardStart = c.width/2+1;
-  const int rewardX = rewardStart+int((tick/2)%(c.width-rewardStart));
+  const int rewardStart = width/2+1;
+  const int rewardX = rewardStart+int((tick/2)%(width-rewardStart));
+  c.offsetX = (now % (2*period)) * scale / (2*period);
   const bool starReward = (tick/cycle) % (2+o.density*3/255) == 1;
   const int rewardY = tall ? floor-7 : 0;
   sprite(c,starReward ? star : mushroom,rewardX,rewardY,starReward ? 0xFFFF20 : 0xFF3020);

@@ -13,11 +13,11 @@ using std::max;
 #define __time_t_defined
 #endif
 #include "../wled00/src/dependencies/time/TimeLib.h"
-#include "../wled00/src/dependencies/time/Time.cpp"
 #include "../wled00/src/dependencies/json/ArduinoJson-v6.h"
 #include "../usermods/matrix_weather/weather_data.h"
 #define PROGMEM
 #define pgm_read_byte(p) (*(const uint8_t*)(p))
+#include "../wled00/src/dependencies/time/Time.cpp"
 #define pgm_read_word(p) (*(const uint16_t*)(p))
 #define pgm_read_dword(p) (*(const uint32_t*)(p))
 #define memcpy_P memcpy
@@ -37,15 +37,16 @@ static uint32_t color_fade(uint32_t color, uint8_t amount) {
 }
 struct TestSegment {
   int height = 8;
-  uint32_t pixels[16][32] = {};
+  int width = 32;
+  uint32_t pixels[64][128] = {};
   bool is2D() { return true; }
-  uint32_t getPixelColorXY(int x, int y) { assert(x >= 0 && x < 32 && y >= 0 && y < height); return pixels[y][x]; }
+  uint32_t getPixelColorXY(int x, int y) { assert(x >= 0 && x < width && y >= 0 && y < height); return pixels[y][x]; }
   uint32_t color_from_palette(uint16_t index, bool, bool, uint8_t) {
     return 0x010001 | ((index & 255) << 16) | ((255 - (index & 255)) << 8);
   }
   void fill(uint32_t color) { for (auto& row : pixels) for (auto& pixel : row) pixel = color; }
   void setPixelColorXY(int x, int y, uint32_t color) {
-    if (x < 0 || x >= 32 || y < 0 || y >= height) {
+    if (x < 0 || x >= width || y < 0 || y >= height) {
       std::cerr << "Pixel out of bounds: " << x << ',' << y << " at " << fakeMillis << '\n';
       std::abort();
     }
@@ -54,7 +55,7 @@ struct TestSegment {
 } segment;
 static struct { bool isMatrix = true; } strip;
 #define SEGMENT segment
-#define SEG_W 32
+#define SEG_W segment.width
 #define SEG_H segment.height
 #define SEGCOLOR(index) clockColor
 #define BLACK 0
@@ -212,7 +213,7 @@ int main() {
   options.showSunrise = options.showSunset = options.forecast24h = options.forecast7d = true;
   options.showDate = options.showFeelsLike = true; options.fahrenheit = false;
   fakeMillis = receivedAt = 0; modeWeatherClock();
-  uint32_t top[8][32]; memcpy(top, segment.pixels, sizeof(top));
+  uint32_t top[8][128]; memcpy(top, segment.pixels, sizeof(top));
   bool solarSeen = false, forecastSeen = false;
   for (fakeMillis = 0; fakeMillis < 360000; fakeMillis += 1000) {
     receivedAt = fakeMillis; modeWeatherClock();
@@ -236,7 +237,7 @@ int main() {
   weather.valid = true; weather.temperature = 23; fakeMillis = receivedAt = 1000;
   clockColor = 0; // A black fixed clock color must not suppress a selected palette.
   modeWeatherClock();
-  uint32_t paletteFrame[16][32]; memcpy(paletteFrame, segment.pixels, sizeof(paletteFrame));
+  uint32_t paletteFrame[16][128]; memcpy(paletteFrame, segment.pixels, sizeof(paletteFrame));
   fakeMillis += 500; modeWeatherClock();
   assert(memcmp(paletteFrame, segment.pixels, sizeof(paletteFrame)) == 0);
   options.clockPaletteSpeed = 255; modeWeatherClock();
@@ -270,6 +271,29 @@ int main() {
   assert(textVisible);
   segment.fill(0); options.weatherTextColor = 0; drawClock(font, localTime, 3, false);
   for (auto& row : segment.pixels) for (auto pixel : row) assert(pixel == 0);
+  segment.width = 128;
+  segment.height = 64;
+  options = DisplayOptions();
+  options.enabled = true;
+  weather.valid = true;
+  weather.code = 0;
+  weather.daylight = true;
+  clockColor = 0x00FFFF;
+  for (bool fahrenheit : {false, true}) for (int temp : {-90, -12, 0, 23, 60}) {
+    options.fahrenheit = fahrenheit;
+    weather.temperature = temp;
+    modeWeatherClock();
+    assert(segment.pixels[10][63] == clockColor && segment.pixels[10][64] == clockColor);
+    int sun = 0, reading = 0;
+    for (int y = 35; y < 64; y++) for (int x = 0; x < 128; x++) {
+      sun += segment.pixels[y][x] == 0xFFAA00;
+      reading += segment.pixels[y][x] == options.temperatureColor;
+    }
+    assert(sun && reading);
+  }
+  weather.valid = false;
+  modeWeatherClock();
+  assert(segment.pixels[10][63] == clockColor && segment.pixels[48][52] == 0x804000);
   std::cout << "Palette animation/static mode, independent weather text, and black colors passed\n";
   std::cout << "8/16-row displays, all layouts/times/temperature extremes/forecast pages/icons and stale combined clock passed\n";
 }

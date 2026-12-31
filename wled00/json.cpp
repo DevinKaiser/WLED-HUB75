@@ -1,4 +1,7 @@
 #include "wled.h"
+#ifdef WLED_ENABLE_SM16380
+#include "src/sm16380/words.h"
+#endif
 
 #define JSON_PATH_STATE      1
 #define JSON_PATH_INFO       2
@@ -381,6 +384,17 @@ bool deserializeState(JsonObject root, byte callMode, byte presetId)
 {
   bool stateResponse = root["v"] | false;
 
+  #ifdef WLED_ENABLE_SM16380
+  // Startup tests and legacy delay tests are mutually exclusive and transient.
+  if (!presetId && root["smTest"].is<unsigned>()) {
+    const unsigned test = root["smTest"].as<unsigned>();
+    if (test <= Sm16380::Pulse4Reference) BusHub75Matrix::requestedTest.store(int(test));
+  } else if (!presetId && root["smDelay"].is<unsigned>()) {
+    const unsigned slots = root["smDelay"].as<unsigned>();
+    if (slots <= Sm16380::MAX_DELAY_SLOTS) BusHub75Matrix::requestedTest.store(-int(slots));
+  }
+  #endif
+
   #if defined(WLED_DEBUG) && defined(WLED_DEBUG_HOST)
   netDebugEnabled = root["debug"] | netDebugEnabled;
   #endif
@@ -667,6 +681,11 @@ void serializeState(JsonObject root, bool forPreset, bool includeBri, bool segme
     root["ps"] = (currentPreset > 0) ? currentPreset : -1;
     root["pl"] = currentPlaylist;
     root["ledmap"] = currentLedmap;
+    #ifdef WLED_ENABLE_SM16380
+    const int test = BusHub75Matrix::appliedTest.load();
+    root["smDelay"] = test <= 0 && test >= -int(Sm16380::MAX_DELAY_SLOTS) ? -test : -1;
+    root["smTest"] = test >= 0 ? test : -1;
+    #endif
 
     UsermodManager::addToJsonState(root);
 

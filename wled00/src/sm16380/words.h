@@ -6,14 +6,99 @@ namespace Sm16380 {
 // One word per DCLK. Low byte matches the bench test, bits 8..12 drive A..E.
 // Preserve the diagnostic's VSYNC, pre-active and GCLK start pulses.
 constexpr unsigned PREFIX = 152;
-constexpr unsigned WORDS = PREFIX + STREAM;
-inline uint16_t sample(const uint8_t* frame, unsigned clock) {
+// Start commands in the quiet tail of row 31. The start pulse
+// replaces the last row-zero strobe, at the usual 28-clock address offset.
+constexpr unsigned ROW_ZERO_START = PREFIX - PERIOD;
+constexpr unsigned MAX_DELAY_SLOTS = 10;
+// Positive IDs select startup profiles. Negative IDs retain the delay tests.
+enum StartupTest : int { Baseline, Pulse8, Pulse4, EarlyAddress, LateAddress, ReferenceRegister, Pulse4Reference };
+constexpr StartupTest DEFAULT_PROFILE = Pulse4Reference;
+
+// Internal request only. Any explicit diagnostic selection overrides the replay.
+constexpr int AUTO_RECOVERY = Pulse4Reference + 1;
+
+// Replay the live -Recover sequence once for panels powered after the ESP32.
+struct PanelRecovery {
+  static constexpr uint32_t START_MS = 10000;
+  static constexpr uint32_t HOLD_MS = 2000;
+  uint32_t started = 0;
+  StartupTest stage = DEFAULT_PROFILE;
+  bool finished = false;
+
+  // Advance at page boundaries without pausing pixel updates or register writes.
+  int selectProfile(uint32_t uptime, int requested) {
+    if (requested != AUTO_RECOVERY) {
+      finished = true;
+      return requested;
+    }
+    if (finished) return DEFAULT_PROFILE;
+    if (stage == DEFAULT_PROFILE) {
+      if (uptime < START_MS) return DEFAULT_PROFILE;
+      stage = Pulse4;
+      started = uptime;
+    } else if (uptime - started >= HOLD_MS) {
+      if (stage == Pulse4) {
+        stage = ReferenceRegister;
+        started = uptime;
+      } else {
+        stage = DEFAULT_PROFILE;
+        finished = true;
+      }
+    }
+    return stage;
+  }
+};
+
+// Prime on black in the same profile order as Test-Startup.ps1 -CompareCombined.
+// The first DMA page sends CONFIG[0] before the worker starts.
+struct BootSequence {
+  unsigned page = 0;
+
+  // Complete both register passes and one T6 page before accepting pixels.
+  bool ready() const { return page > 2 * REGISTER_COUNT; }
+
+  // Pair the short pulse with the reference word only after a full T5 pass.
+  StartupTest profile() const {
+    if (page < REGISTER_COUNT) return Pulse4;
+    if (page < 2 * REGISTER_COUNT) return ReferenceRegister;
+    return DEFAULT_PROFILE;
+  }
+
+  // Enter T5 at register 0x16 just as the interactive switch does.
+  unsigned reg() const {
+    return page < REGISTER_COUNT ? page : (page + REGISTER_16_INDEX) % REGISTER_COUNT;
+  }
+};
+constexpr unsigned START_PULSE = 52;
+struct Startup {
+  unsigned addressClock;
+  unsigned width;
+  bool reference;
+  // Keep LAT, GCLK rising edges and all subsequent scan addresses fixed.
+  constexpr Startup(int test = Baseline) :
+    addressClock(test == EarlyAddress ? 8 : test == LateAddress ? 44 : ROW_ZERO_START),
+    width(test == Pulse8 ? 8 : (test == Pulse4 || test == Pulse4Reference) ? 4 : 12),
+    reference(test == ReferenceRegister || test == Pulse4Reference) {}
+};
+static_assert(SCAN >= Layout(4).configClocks() + PREFIX + MAX_DELAY_SLOTS * Layout(4).clocks(),
+              "Restart and delayed data must fit in scan padding");
+static_assert(SCAN % 32 == 0, "DMA pages must contain whole 64-byte blocks");
+
+// Emit exactly layout.stream() words, including the restart at the front.
+inline uint16_t sample(const uint8_t* frame, unsigned clock, unsigned configEnd = 0, unsigned delayClocks = 0, Startup startup = {}) {
   if (clock < PREFIX) {
-    if (clock < 3 || (clock >= 11 && clock < 22) || (clock >= 30 && clock < 44)) return LAT;
-    return clock >= 52 && clock < 64 ? GCLK : 0;
+    const unsigned address = clock < startup.addressClock ? (ROWS - 1) << 8 : 0;
+    if (clock < 3 || (clock >= 11 && clock < 22) || (clock >= 30 && clock < 44)) return address | LAT;
+    return address | (clock >= START_PULSE && clock < START_PULSE + startup.width ? GCLK : 0);
   }
   const unsigned i = clock - PREFIX;
-  return frame[i] | (((i / PERIOD + 1) % ROWS) << 8);
+  // Borrow quiet clocks from the tail. Only RGB and LAT move, never GCLK or A-E.
+  uint8_t value = frame[i];
+  if (delayClocks && i >= configEnd) {
+    value &= GCLK;
+    if (i >= configEnd + delayClocks) value |= frame[i - delayClocks] & (RGB | LAT);
+  }
+  return value | (((i / PERIOD + 1) % ROWS) << 8);
 }
 } // namespace Sm16380
 // AI: end

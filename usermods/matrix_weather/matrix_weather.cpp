@@ -186,7 +186,7 @@ uint8_t conditionIcon(uint8_t code, bool daylight) {
 // Original 7x7 art: clear day/night, partly cloudy day/night, cloud, fog, drizzle,
 // rain, freezing rain, snow, thunder, hail, sunrise and sunset. Tall pages use the native
 // 14x14 set in weather_icons.h; animation stays within the selected tile size.
-void drawIcon(uint8_t icon, int x, int yOffset = -1, bool large = false) {
+void drawIcon(uint8_t icon, int x, int yOffset = -1, bool large = false, int scale = 1) {
   static const uint8_t icons[ICON_COUNT][7] PROGMEM = {
     {0x08,0x2A,0x1C,0x7F,0x1C,0x2A,0x08}, {0x1C,0x30,0x60,0x60,0x60,0x32,0x1C},
     {0x20,0x74,0x28,0x1C,0x3E,0x7F,0x3E}, {0x30,0x60,0x40,0x1C,0x3E,0x7F,0x3E},
@@ -202,7 +202,7 @@ void drawIcon(uint8_t icon, int x, int yOffset = -1, bool large = false) {
   };
   if (icon >= ICON_COUNT) return;
   const int size = large ? 14 : 7;
-  if (yOffset < 0) yOffset = (SEG_H - size) / 2;
+  if (yOffset < 0) yOffset = (SEG_H - size * scale) / 2;
   uint32_t color = pgm_read_dword(&colors[icon]);
   const bool phase = options.animateIcons && (millis() / 500) % 2;
   if (phase && (icon == 0 || icon == 10)) color = color_fade(color, 150);
@@ -210,7 +210,10 @@ void drawIcon(uint8_t icon, int x, int yOffset = -1, bool large = false) {
   for (int y = 0; y < size; y++) {
     uint16_t row = large ? pgm_read_word(&MatrixWeather::LARGE_ICONS[icon][y]) : pgm_read_byte(&icons[icon][y]);
     if (phase && y >= (large ? 9 : 5) && (icon == 6 || icon == 7 || icon == 8 || icon == 11)) row = (row >> 1) | ((row & 1) << (size - 1));
-    for (int col = 0; col < size; col++) if (row & (1U << (size - 1 - col))) SEGMENT.setPixelColorXY(x + col, yOffset + y, color);
+    for (int col = 0; col < size; col++) if (row & (1U << (size - 1 - col))) {
+      for (int dy = 0; dy < scale; dy++) for (int dx = 0; dx < scale; dx++)
+        SEGMENT.setPixelColorXY(x + col * scale + dx, yOffset + y * scale + dy, color);
+    }
   }
 }
 
@@ -397,9 +400,63 @@ void drawLowerWeather(FontManager& font, const Page& page, time_t clockTime) {
   }
 }
 
+// Fixed-width numerals keep the colon on the panel seam as the time changes.
+void drawWideGlyph(char ch, int x, int y, int scaleX, int scaleY, uint32_t color) {
+  static const uint8_t glyphs[][7] = {
+    {14,17,17,17,17,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31},
+    {30,1,1,14,1,1,30}, {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
+    {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14},
+    {14,17,17,15,1,1,14}, {0,0,0,14,0,0,0}, {15,16,16,16,16,16,15},
+    {31,16,16,30,16,16,16}
+  };
+  const int index = ch >= '0' && ch <= '9' ? ch - '0' : ch == 'C' ? 11 : ch == 'F' ? 12 : 10;
+  for (int row = 0; row < 7; row++) for (int col = 0; col < 5; col++) {
+    if (!(glyphs[index][row] & (16 >> col))) continue;
+    for (int dy = 0; dy < scaleY; dy++) for (int dx = 0; dx < scaleX; dx++)
+      SEGMENT.setPixelColorXY(x + col * scaleX + dx, y + row * scaleY + dy, color);
+  }
+}
+
+// Keep current conditions below the time, independent of the small-panel page cycle.
+void drawWideClock() {
+  const bool synced = year(localTime) >= 2020;
+  const int values[] = {hour(localTime)/10, hour(localTime)%10, minute(localTime)/10, minute(localTime)%10};
+  const uint8_t phase = options.clockPaletteSpeed ? millis() / (256 - options.clockPaletteSpeed) : 0;
+  const uint32_t color = displayColor(options.clockPalette ? SEGMENT.color_from_palette(phase, false, true, 0) : SEGCOLOR(0));
+  const int starts[] = {4, 33, 70, 99};
+  for (int i = 0; i < 4; i++) drawWideGlyph(synced ? '0' + values[i] : '-', starts[i], 3, 5, 4, color);
+  if (!options.blinkColon || second(localTime) % 2 == 0) {
+    for (int y : {10, 20}) for (int dy = 0; dy < 4; dy++) for (int x = 62; x < 66; x++)
+      SEGMENT.setPixelColorXY(x, y + dy, color);
+  }
+  if (!options.enabled || (!weather.valid && !options.iconTest)) {
+    for (int x : {47, 66}) drawWideGlyph('-', x, 38, 3, 3, displayColor(0x804000));
+    return;
+  }
+  if (options.iconTest) {
+    drawIcon(((millis() - pageEpoch) / (options.pageSeconds * 1000UL)) % ICON_COUNT, 50, 35, true, 2);
+    return;
+  }
+  const long value = lroundf(options.fahrenheit ? weather.temperature * 1.8f + 32 : weather.temperature);
+  char reading[6];
+  const int count = snprintf(reading, sizeof(reading), "%ld", value);
+  if (count < 1 || count > 4) return;
+  const uint32_t ink = displayColor(temperatureColor(weather.temperature));
+  // Allow room for a signed three-digit Fahrenheit reading, degree ring and unit.
+  const int stride = count == 4 ? 15 : 18;
+  int x = (128 - (28 + 7 + count * stride + 9 + 15)) / 2;
+  drawIcon(conditionIcon(weather.code, weather.daylight), x, 35, true, 2);
+  x += 35;
+  for (int i = 0; i < count; i++, x += stride) drawWideGlyph(reading[i], x, 38, stride / 6, 3, ink);
+  for (int dy = 0; dy < 6; dy++) for (int dx = 0; dx < 6; dx++)
+    if (dx < 2 || dx >= 4 || dy < 2 || dy >= 4) SEGMENT.setPixelColorXY(x + dx, 38 + dy, ink);
+  drawWideGlyph(options.fahrenheit ? 'F' : 'C', x + 9, 38, 3, 3, ink);
+}
+
 // Clock/weather page renderer: one cached font, no per-frame network calls or dynamic strings.
 void modeWeatherClock() {
   SEGMENT.fill(BLACK);
+  if (strip.isMatrix && SEGMENT.is2D() && SEG_W == 128 && SEG_H == 64) return drawWideClock();
   if (!options.enabled || !strip.isMatrix || !SEGMENT.is2D() || SEG_W != 32 || (SEG_H != 8 && SEG_H != 16)) return;
   uint32_t age;
   const Page page = currentPage(age);

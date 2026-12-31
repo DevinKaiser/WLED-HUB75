@@ -37,7 +37,29 @@ static void checkLayout(unsigned width, unsigned height, unsigned rows) {
   }
 }
 
+// Verify every raster position and wrap around from the last pixel.
+static void checkProbe(unsigned width, unsigned height) {
+  for (bool row : {false, true}) {
+    const unsigned count = row ? height : width * height;
+    for (unsigned step = 0; step <= count; ++step) {
+      unsigned writes = 0;
+      const unsigned expected = (count - 1 + step) % count;
+      MatrixTest::probe(width, height, 255, 255, step, row, 0x123456, [&](unsigned x, unsigned y, uint32_t color) {
+        assert(x == (row ? writes : expected % width));
+        assert(y == (row ? expected : expected / width));
+        assert(color == 0x123456);
+        writes++;
+      });
+      assert(writes == (row ? width : 1));
+    }
+  }
+}
+
+// Exercise all supported panel arrangements and small preview sizes.
 int main() {
+  checkProbe(64, 64);
+  checkProbe(128, 64);
+  checkProbe(128, 128);
   for (unsigned rows : {1U, 2U}) {
     checkLayout(128, 64 * rows, rows);
     checkLayout(64, 64, rows);

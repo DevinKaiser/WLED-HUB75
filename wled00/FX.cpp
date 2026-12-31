@@ -5327,6 +5327,12 @@ static void renderMatrixTest(unsigned rows) {
   const unsigned width = SEG_W, height = SEG_H;
   SEGMENT.fill(BLACK);
   auto pixel = [](unsigned x, unsigned y, uint32_t color) { SEGMENT.setPixelColorXY(x, y, color); };
+  if (!SEGENV.call || !SEGMENT.check2 || !SEGMENT.check1) SEGENV.step = strip.now;
+  if (SEGMENT.check2) {
+    const unsigned step = SEGMENT.check1 ? (strip.now - SEGENV.step) / (1000 - SEGMENT.speed * 3) : 0;
+    MatrixTest::probe(width, height, SEGMENT.custom1, SEGMENT.custom2, step, SEGMENT.check3, SEGCOLOR(0), pixel);
+    return;
+  }
   MatrixTest::render(width, height, rows, pixel);
   if (SEGMENT.check1 && width && height) {
     const unsigned step = strip.now / (128 - SEGMENT.speed * 3 / 8);
@@ -5338,8 +5344,8 @@ static void renderMatrixTest(unsigned rows) {
 
 static void matrixTest2x1() { renderMatrixTest(1); }
 static void matrixTest2x2() { renderMatrixTest(2); }
-static const char MATRIX_TEST_2X1[] PROGMEM = "Matrix Test 2x1@Sweep speed,,,,,Sweep;;;2;o1=0";
-static const char MATRIX_TEST_2X2[] PROGMEM = "Matrix Test 2x2@Sweep speed,,,,,Sweep;;;2;o1=0";
+static const char MATRIX_TEST_2X1[] PROGMEM = "Matrix Test 2x1@Sweep speed,,X,Y,,Sweep,Probe,Full row;Probe;;2;o1=0,o2=0,o3=0,c1=0,c2=0";
+static const char MATRIX_TEST_2X2[] PROGMEM = "Matrix Test 2x2@Sweep speed,,X,Y,,Sweep,Probe,Full row;Probe;;2;o1=0,o2=0,o3=0,c1=0,c2=0";
 // AI: end
 
 /////////////////////////////
